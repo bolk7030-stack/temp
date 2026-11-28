@@ -1,67 +1,58 @@
 #!/bin/sh
-# dup-lab.sh -- zero-added-delay redundancy for the PS5's upstream game packets,
-# with the same BLIND A/B harness as timing-lab.sh.
-#
-# WHY NOT PRIVACY ANYMORE
-#   EA's server terminates your game flow and sees the real arrival time of every
-#   packet. The only ways to change what it sees: delay packets (ruled out), pad
-#   them (corrupts encrypted game data), or add fake ones (injects junk into EA's
-#   server). So timing privacy without delay isn't available. This lab tests what
-#   zero delay CAN do: make a dropped packet stop being a dropped input.
+# dup-lab.sh (v2) -- send each PS5 upstream game packet N times (you choose N),
+# with zero added delay, plus the blind A/B harness.
 #
 # HOW IT WORKS
-#   PS5 outbound game packets are redirected at LAN ingress into a dedicated IFB,
-#   where netem DUPLICATES them: the original goes out immediately, the copy right
-#   behind it. No delay is added. If the original arrives, the game discards the
-#   copy; if the original is lost, the copy still delivers your input.
-#   CAKE/SQM on the WAN is untouched. Only upstream (your inputs) is duplicated.
+#   An nftables rule in its own table (ip duplab) watches the PS5's game packets
+#   leaving through the WAN, AFTER NAT. For each one it sends N-1 identical copies
+#   straight to your ISP gateway (the kernel 'dup' statement -- same mechanism as
+#   the iptables TEE mirror target); the original continues untouched. Copies leave
+#   within microseconds of the original -- nothing is held or delayed.
+#   The game keeps the first copy that arrives and discards the rest.
+#   CAKE still shapes everything, copies included. Inbound traffic is untouched.
 #
-#   Limit: copies leave back-to-back, so they cover isolated drops, not a burst
-#   that takes both. If your upstream path has ~0% loss, this does nothing --
-#   and the blind results will show that.
+#   Limits: copies leave back-to-back, so they cover isolated drops, not a burst
+#   that takes all of them. If your upstream has ~0% loss, nothing changes.
+#   Cost: N x your game upload (tens of kbit/s -- still tiny).
+#   If you see disconnects or kicks at high N, drop back to 2.
 #
-# PROFILES
-#   off               remove the layer (CAKE untouched)
-#   pass              PLACEBO: same redirect path, no duplication. If 'pass' rates
-#                     like 'dup', you felt the machinery, not the redundancy.
-#   dup [percent]     duplicate this % of upstream game packets (default 100)
+# COMMANDS
+#   send <N>          every game packet leaves N times total (N = 2..5)
+#   off               remove the rule (CAKE untouched)
+#   blind             apply a hidden setting from: off + POOL (balanced blocks)
+#   rate <1-10>       log your feel score against the hidden setting
+#   reveal            show the active setting (unblinds this session)
+#   results           per-setting mean / sd / n over BLIND sessions only
+#   status            setting + packet counters (hidden during a blind session)
 #
-# BLIND HARNESS
-#   blind             apply a hidden profile (balanced: every 3 sessions cover all 3)
-#   rate <1-10>       log your feel score against the hidden profile
-#   reveal            show the active profile (unblinds this session)
-#   results           per-profile mean / sd / n over BLIND sessions only
-#   status            profile + counters (hidden during a blind session)
-#
-# CONFIG (env):  PS5=<ip>   LANDEV=br-lan   PORT=3659|any   LABDIR=/root/.dup-lab
-# NOTES: IPv4 only. Not persistent across reboot. Don't run alongside timing-lab.sh.
-#        Needs kmod-netem + tc-full (auto-installed via apk on first use).
+# CONFIG (env):  PS5=<ip>   PORT=3659|any   POOL="2 3"   LABDIR=/root/.dup-lab2
+#                WANDEV / GW come from your default route (override if needed)
+# NOTES: IPv4 only. Not persistent across reboot. Needs kmod-nft-dup-inet
+#        (auto-installed via apk). Flow offloading must stay OFF, or established
+#        game packets skip the rule. Replaces dup-lab v1 (IFB version) and removes
+#        its leftovers automatically if it's still active.
 
 set -f
 PS5="${PS5:-}"
-LANDEV="${LANDEV:-br-lan}"
 PORT="${PORT:-3659}"
-LABDIR="${LABDIR:-/root/.dup-lab}"
-IFB="ifb-dup"
-PRIO_A=4920
-PRIO_B=4921
+POOL="${POOL:-2 3}"
+LABDIR="${LABDIR:-/root/.dup-lab2}"
+LANDEV="${LANDEV:-br-lan}"
+LEGACY_STATE="${LEGACY_STATE:-/root/.dup-lab/state}"
+WANDEV="${WANDEV:-}"
+GW="${GW:-}"
+TABLE="duplab"
 STATE="$LABDIR/state"
 QUEUE="$LABDIR/blind-queue"
 LOG="$LABDIR/ratings.csv"
-CREATED_INGRESS=0
 
 mkdir -p "$LABDIR" || { echo "!! cannot create $LABDIR" >&2; exit 1; }
 
 die()   { echo "!! $*" >&2; exit 1; }
 isnum() { case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac; }
 getst() { [ -f "$STATE" ] && sed -n "s/^$1=//p" "$STATE"; }
-layer_active() { ip link show "$IFB" >/dev/null 2>&1; }
-
-no_timing_lab() {
-    if ip link show ifb-lab >/dev/null 2>&1; then
-        die "timing-lab is still active (it would intercept the packets first). Run: sh timing-lab.sh off"
-    fi
-}
+rule_active()  { nft list table ip "$TABLE" >/dev/null 2>&1; }
+valid_times()  { isnum "$1" && [ "$1" -ge 2 ] && [ "$1" -le 5 ]; }
 
 detect_ps5() {
     [ -n "$PS5" ] && return 0
@@ -72,127 +63,129 @@ detect_ps5() {
     [ -n "$PS5" ] || die "PS5 IP unknown. Run as: PS5=192.168.1.x sh dup-lab.sh <cmd>"
 }
 
-ensure_ifb() {
-    if ! layer_active; then
-        ip link add name "$IFB" type ifb 2>/dev/null \
-            || die "cannot create $IFB (kmod-ifb missing? SQM normally installs it)"
-    fi
-    ip link set dev "$IFB" up || die "cannot bring up $IFB"
+detect_wan() {
+    ROUTE=$(ip route show default 2>/dev/null | head -n 1)
+    [ -n "$WANDEV" ] || WANDEV=$(echo "$ROUTE" | awk '{for (i = 1; i < NF; i++) if ($i == "dev") { print $(i+1); exit }}')
+    [ -n "$GW" ]     || GW=$(echo "$ROUTE" | awk '{for (i = 1; i < NF; i++) if ($i == "via") { print $(i+1); exit }}')
+    [ -n "$WANDEV" ] || die "can't find the WAN device from the default route (set WANDEV=...)"
+    [ -n "$GW" ]     || die "default route has no gateway address (PPPoE?) -- set GW=<next hop> manually"
 }
 
-ensure_netem() {
-    modprobe sch_netem 2>/dev/null
-    if ! tc qdisc replace dev "$IFB" root netem limit 1000 2>/dev/null; then
-        echo "== netem support missing -- installing kmod-netem + tc-full ..."
+guards() {
+    if ip link show ifb-lab >/dev/null 2>&1; then
+        die "timing-lab is still active -- run: sh timing-lab.sh off"
+    fi
+    if [ "$(uci -q get firewall.@defaults[0].flow_offloading)" = "1" ]; then
+        die "flow offloading is ON -- established game packets would skip the rule. Turn it off first."
+    fi
+}
+
+legacy_cleanup() {   # remove dup-lab v1 (IFB version) if it's still active
+    ip link show ifb-dup >/dev/null 2>&1 || return 0
+    tc filter del dev "$LANDEV" parent ffff: protocol ip prio 4920 2>/dev/null
+    tc filter del dev "$LANDEV" parent ffff: protocol ip prio 4921 2>/dev/null
+    if grep -q '^created_ingress=1$' "$LEGACY_STATE" 2>/dev/null; then
+        tc qdisc del dev "$LANDEV" ingress 2>/dev/null
+    fi
+    tc qdisc del dev ifb-dup root 2>/dev/null
+    ip link del ifb-dup 2>/dev/null
+    sed -i 's/^profile=.*/profile=off/' "$LEGACY_STATE" 2>/dev/null
+    echo "== removed the old dup-lab (IFB version) that was still active"
+}
+
+probe_dup() {   # check mode: validates in the kernel without creating anything
+    printf 'table ip duplab_probe {\n  chain c {\n    type filter hook postrouting priority 300; policy accept;\n    meta mark 0x7ab1cdef dup to %s device "%s"\n  }\n}\n' \
+        "$GW" "$WANDEV" | nft -c -f - >/dev/null 2>&1
+}
+
+ensure_dup() {
+    if ! probe_dup; then
+        echo "== kernel 'dup' support missing -- installing kmod-nft-dup-inet ..."
         apk update >/dev/null 2>&1
-        apk add kmod-netem tc-full >/dev/null 2>&1
-        modprobe sch_netem 2>/dev/null
-        tc qdisc replace dev "$IFB" root netem limit 1000 2>/dev/null \
-            || die "netem unavailable. Try manually: apk add kmod-netem tc-full"
+        apk add kmod-nft-dup-inet >/dev/null 2>&1
+        probe_dup || die "nftables dup unavailable. Try: apk add kmod-nft-dup-inet  (or: apk search nft-dup)"
     fi
 }
 
-unhook_filters() {
-    tc filter del dev "$LANDEV" parent ffff: protocol ip prio $PRIO_A 2>/dev/null
-    tc filter del dev "$LANDEV" parent ffff: protocol ip prio $PRIO_B 2>/dev/null
-}
-
-hook() {
-    ip link show "$LANDEV" >/dev/null 2>&1 || die "LAN device $LANDEV not found (set LANDEV=...)"
-    if tc qdisc show dev "$LANDEV" | grep -q "ingress"; then
-        CREATED_INGRESS=$(getst created_ingress)
-        [ -n "$CREATED_INGRESS" ] || CREATED_INGRESS=0
-    else
-        tc qdisc add dev "$LANDEV" handle ffff: ingress || die "cannot add ingress qdisc on $LANDEV"
-        CREATED_INGRESS=1
-    fi
-    unhook_filters
+build_ruleset() {   # $1 = times sent
+    DUPS=""; i=1
+    while [ "$i" -lt "$1" ]; do
+        DUPS="$DUPS dup to $GW device \"$WANDEV\""
+        i=$((i + 1))
+    done
+    # matched on the conntrack ORIGINAL tuple, so NAT port changes don't matter;
+    # copies are untracked, so they can never match and be copied again
+    M="oifname \"$WANDEV\" ct original ip saddr $PS5 meta l4proto udp"
     if [ "$PORT" = "any" ]; then
-        tc filter add dev "$LANDEV" parent ffff: protocol ip prio $PRIO_A u32 \
-            match ip src "$PS5/32" match ip protocol 17 0xff \
-            action mirred egress redirect dev "$IFB" || die "redirect filter install failed"
+        RULES="    $M counter$DUPS"
     else
-        tc filter add dev "$LANDEV" parent ffff: protocol ip prio $PRIO_A u32 \
-            match ip src "$PS5/32" match ip protocol 17 0xff match ip dport "$PORT" 0xffff \
-            action mirred egress redirect dev "$IFB" || die "redirect filter install failed"
-        tc filter add dev "$LANDEV" parent ffff: protocol ip prio $PRIO_B u32 \
-            match ip src "$PS5/32" match ip protocol 17 0xff match ip sport "$PORT" 0xffff \
-            action mirred egress redirect dev "$IFB" || die "redirect filter install failed"
+        RULES="    $M ct original proto-dst $PORT counter$DUPS
+    $M ct original proto-src $PORT ct original proto-dst != $PORT counter$DUPS"
     fi
+    RULESET="table ip $TABLE {
+  chain post {
+    type filter hook postrouting priority 300; policy accept;
+$RULES
+  }
+}"
 }
 
-teardown() {   # $1 = blind flag to record (default 0)
-    CI=$(getst created_ingress)
-    [ "$CREATED_INGRESS" = "1" ] && CI=1
+teardown() {   # $1 = blind flag to record
+    nft delete table ip "$TABLE" 2>/dev/null
     [ -n "$PS5" ] || PS5=$(getst ps5)
-    unhook_filters
-    [ "$CI" = "1" ] && tc qdisc del dev "$LANDEV" ingress 2>/dev/null
-    if layer_active; then
-        tc qdisc del dev "$IFB" root 2>/dev/null
-        ip link del "$IFB" 2>/dev/null
-    fi
-    CREATED_INGRESS=0
-    printf 'profile=off\nargs=\nblind=%s\ncreated_ingress=0\nps5=%s\n' "${1:-0}" "$PS5" > "$STATE"
+    printf 'profile=off\ntimes=1\nblind=%s\nps5=%s\nwandev=\ngw=\n' "${1:-0}" "$PS5" > "$STATE"
 }
 
-apply() {   # $1=label  $2=netem args  $3=blind flag
+apply_times() {   # $1 = times sent, $2 = blind flag
+    valid_times "$1" || die "send takes 2-5 (2 = the original plus one copy)"
     [ "$PORT" = "any" ] || isnum "$PORT" || die "PORT must be a number or 'any'"
-    no_timing_lab
+    guards
+    legacy_cleanup
     detect_ps5
-    ensure_ifb
-    ensure_netem
-    hook
-    # word splitting of $2 is intended (netem argument list); globbing is off (set -f)
-    if ! tc qdisc replace dev "$IFB" root netem $2; then
+    detect_wan
+    ensure_dup
+    build_ruleset "$1"
+    nft delete table ip "$TABLE" 2>/dev/null
+    if ! printf '%s\n' "$RULESET" | nft -f -; then
         teardown 0
-        die "netem rejected: $2"
+        die "nft rejected the ruleset"
     fi
-    printf 'profile=%s\nargs=%s\nblind=%s\ncreated_ingress=%s\nps5=%s\n' \
-        "$1" "$2" "${3:-0}" "$CREATED_INGRESS" "$PS5" > "$STATE"
-}
-
-build() {   # sets LABEL / ARGS
-    case "$1" in
-        pass)
-            LABEL="pass-placebo"; ARGS="limit 1000" ;;
-        dup)
-            P=${2:-100}
-            isnum "$P" && [ "$P" -ge 1 ] && [ "$P" -le 100 ] || die "dup: percent must be 1-100"
-            LABEL="dup-${P}"; ARGS="duplicate ${P}% limit 1000" ;;
-        *) die "unknown profile: $1" ;;
-    esac
+    printf 'profile=send-%sx\ntimes=%s\nblind=%s\nps5=%s\nwandev=%s\ngw=%s\n' \
+        "$1" "$1" "${2:-0}" "$PS5" "$WANDEV" "$GW" > "$STATE"
 }
 
 blind() {
+    for n in $POOL; do
+        valid_times "$n" || die "POOL values must be 2-5 (got '$n')"
+    done
     if [ ! -s "$QUEUE" ]; then
         SEED=$(dd if=/dev/urandom bs=16 count=1 2>/dev/null | cksum | cut -d' ' -f1)
-        printf '0\n1\n2\n' \
+        { echo off; for n in $POOL; do echo "$n"; done; } \
             | awk -v s="$SEED" 'BEGIN { srand(s) } { print int(rand() * 1000000) "\t" $0 }' \
             | sort -n | cut -f2 > "$QUEUE"
     fi
-    IDX=$(head -n 1 "$QUEUE")
+    ARM=$(head -n 1 "$QUEUE")
     sed -i '1d' "$QUEUE"
-    case "$IDX" in
-        0) no_timing_lab; teardown 1 ;;
-        1) build pass;    apply "$LABEL" "$ARGS" 1 ;;
-        2) build dup 100; apply "$LABEL" "$ARGS" 1 ;;
-        *) die "blind queue corrupt -- rm $QUEUE and retry" ;;
+    case "$ARM" in
+        off) guards; legacy_cleanup; teardown 1 ;;
+        *)   valid_times "$ARM" || die "blind queue corrupt -- rm $QUEUE and retry"
+             apply_times "$ARM" 1 ;;
     esac
-    echo "== blind profile applied (hidden). Play, then:  sh dup-lab.sh rate <1-10>"
+    echo "== blind setting applied (hidden). Play, then:  sh dup-lab.sh rate <1-10>"
 }
 
 rate() {
     SC="$1"
     isnum "$SC" && [ "$SC" -ge 1 ] && [ "$SC" -le 10 ] || die "usage: rate <1-10>"
     P=$(getst profile)
-    [ -n "$P" ] || die "no session recorded -- run blind (or a profile) first"
-    if [ "$P" != "off" ] && ! layer_active; then
-        die "recorded profile is not actually active (rebooted?) -- not logging. Run blind again."
+    [ -n "$P" ] || die "no session recorded -- run blind (or send N) first"
+    if [ "$P" != "off" ] && ! rule_active; then
+        die "recorded setting is not actually active (rebooted?) -- not logging. Run blind again."
     fi
     BL=$(getst blind)
     printf '%s,%s,%s,%s\n' "$(date +%s)" "$P" "$SC" "${BL:-0}" >> "$LOG"
     if [ "$BL" = "1" ]; then
-        echo "== logged ${SC}/10 against the hidden profile."
+        echo "== logged ${SC}/10 against the hidden setting."
     else
         echo "== logged ${SC}/10 against '$P' (open-label: excluded from results as evidence)."
     fi
@@ -201,9 +194,9 @@ rate() {
 reveal() {
     P=$(getst profile)
     [ -n "$P" ] || die "no session recorded"
-    echo "== active profile: $P   (netem: $(getst args))"
-    if [ "$P" != "off" ] && ! layer_active; then
-        echo "   !! but the layer is not active (rebooted?)"
+    echo "== active setting: $P"
+    if [ "$P" != "off" ] && ! rule_active; then
+        echo "   !! but the rule is not active (rebooted?)"
     fi
     sed -i 's/^blind=1$/blind=0/' "$STATE"
 }
@@ -216,53 +209,58 @@ results() {
             any = 0
             for (p in n) {
                 any = 1; m = s[p] / n[p]; v = q[p] / n[p] - m * m; if (v < 0) v = 0
-                printf "  %-16s n=%-3d mean=%5.2f  sd=%4.2f%s\n", p, n[p], m, sqrt(v), (n[p] < 5 ? "   <- n<5: noise" : "")
+                printf "  %-10s n=%-3d mean=%5.2f  sd=%4.2f%s\n", p, n[p], m, sqrt(v), (n[p] < 5 ? "   <- n<5: noise" : "")
             }
             if (!any) print "  (no blind ratings yet)"
         }' "$LOG" | sort
-    echo "== Gaps under ~1 point, or any n<5, are mood/form -- not the profile."
-    echo "   dup > pass, pass ~ off  -> redundancy is doing something."
-    echo "   dup ~ pass ~ off        -> your path isn't losing packets; nothing to fix here."
-    echo "   pass != off             -> you're feeling the redirect path itself."
+    echo "== Gaps under ~1 point, or any n<5, are mood/form -- not the setting."
+    echo "   off < 2x < 3x     -> redundancy helps, and more helps more."
+    echo "   off < 2x ~ 3x     -> one extra copy is enough."
+    echo "   all about equal   -> your path isn't losing packets; nothing to fix here."
 }
 
 status() {
+    P=$(getst profile)
     if [ "$(getst blind)" = "1" ]; then
         echo "== blind session active -- details hidden. ('reveal' unblinds; 'rate' logs.)"
-        if layer_active || [ "$(getst profile)" = "off" ]; then
-            echo "   layer state: consistent"
+        if { [ "$P" = "off" ] && ! rule_active; } || { [ "$P" != "off" ] && rule_active; }; then
+            echo "   rule state: consistent"
         else
-            echo "   !! layer missing (rebooted?) -- run blind again"
+            echo "   !! rule state doesn't match the session (rebooted?) -- run blind again"
         fi
         return 0
     fi
-    P=$(getst profile)
-    echo "== profile: ${P:-none}   netem: $(getst args)   ps5: $(getst ps5)   lan: $LANDEV   port: $PORT"
+    echo "== setting: ${P:-none}   ps5: $(getst ps5)   wan: $(getst wandev)   gateway: $(getst gw)   port: $PORT"
     if [ -n "$P" ] && [ "$P" != "off" ]; then
-        if layer_active; then
-            tc -s qdisc show dev "$IFB"
-            echo "-- redirect filter hits (should climb while you play):"
-            tc -s filter show dev "$LANDEV" parent ffff: 2>/dev/null | grep -E "rule hit|success" | head -4
-            echo "   Check: with dup-100, 'Sent ... pkt' above should be ~2x the filter hits."
-            echo "   0 hits during a match = not matching: wrong PS5 IP / PORT, or the game is on IPv6."
+        if rule_active; then
+            T=$(getst times)
+            HITS=$(nft list table ip "$TABLE" | awk '/counter packets/ { for (i = 1; i < NF; i++) if ($i == "packets") s += $(i+1) } END { print s + 0 }')
+            echo "   game packets matched: $HITS  (each one left the router ${T} times)"
+            echo "   0 during a match = not matching: wrong PS5 IP / PORT, IPv6, or offloading on."
+            if [ "$PORT" = "any" ]; then F="udp"; else F="udp port $PORT"; fi
+            echo "   See it on the wire:  tcpdump -i $(getst wandev) -n -c 12 $F"
+            echo "   (each packet should appear ${T} times in a row, same length)"
         else
-            echo "   !! profile recorded but layer not active (rebooted?)"
+            echo "   !! setting recorded but the rule is gone (rebooted?)"
         fi
     fi
 }
 
 case "$1" in
+    send)
+        apply_times "$2" 0
+        echo "== every PS5 game packet now leaves ${2}x  (copies to gateway $GW via $WANDEV)" ;;
+    dup)
+        apply_times 2 0
+        echo "== every PS5 game packet now leaves 2x  (copies to gateway $GW via $WANDEV)" ;;
     off)
+        legacy_cleanup
         teardown 0
-        echo "== duplication layer removed (CAKE untouched)" ;;
-    pass|dup)
-        build "$1" "$2"
-        apply "$LABEL" "$ARGS" 0
-        echo "== applied $LABEL  (netem: $ARGS) on PS5 $PS5 upstream" ;;
+        echo "== duplication removed (CAKE untouched)" ;;
     blind)   detect_ps5; blind ;;
     rate)    rate "$2" ;;
     reveal)  reveal ;;
     results) results ;;
     status)  status ;;
-    *)       sed -n '2,40p' "$0"; exit 1 ;;
+    *)       sed -n '2,38p' "$0"; exit 1 ;;
 esac
