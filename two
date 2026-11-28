@@ -1,47 +1,56 @@
 #!/bin/sh
-# dup-lab.sh (v2) -- send each PS5 upstream game packet N times (you choose N),
-# with zero added delay, plus the blind A/B harness.
+# dup-lab.sh (v3) -- redundant upstream game packets with configurable TIME STAGGER,
+# to cover BURSTY loss, plus the blind A/B harness. Zero delay on your real input.
 #
-# HOW IT WORKS
-#   An nftables rule in its own table (ip duplab) watches the PS5's game packets
-#   leaving through the WAN, AFTER NAT. For each one it sends N-1 identical copies
-#   straight to your ISP gateway (the kernel 'dup' statement -- same mechanism as
-#   the iptables TEE mirror target); the original continues untouched. Copies leave
-#   within microseconds of the original -- nothing is held or delayed.
-#   The game keeps the first copy that arrives and discards the rest.
-#   CAKE still shapes everything, copies included. Inbound traffic is untouched.
+# WHY STAGGER
+#   v2 sent copies back-to-back (microseconds apart) -- great for an isolated drop,
+#   useless against a burst that takes the whole contiguous run. v3 can space the
+#   copies out in TIME: the ORIGINAL still leaves instantly (your input is never
+#   delayed); each backup leaves a few ms later, outside the burst window that hit
+#   the original. The game uses whichever arrives first -- a surviving original makes
+#   the late copy a no-op; a burst-lost original gets recovered by a copy, a few ms
+#   late instead of never. Keep stagger SMALL: a copy later than the game's input
+#   window is stale and useless.
 #
-#   Limits: copies leave back-to-back, so they cover isolated drops, not a burst
-#   that takes all of them. If your upstream has ~0% loss, nothing changes.
-#   Cost: N x your game upload (tens of kbit/s -- still tiny).
-#   If you see disconnects or kicks at high N, drop back to 2.
+# KNOBS (pass on the command line)
+#   send <N> [S]       N = times sent total (2..5). S = stagger gap in ms (0..15).
+#                      S=0  -> back-to-back (the v2 path, kernel-proven).
+#                      S>0  -> copy k leaves at k*S ms (ramped across the burst):
+#                             send 3 6  = original@0, copy@6ms, copy@12ms.
+#   off               remove everything (CAKE untouched).
 #
-# COMMANDS
-#   send <N>          every game packet leaves N times total (N = 2..5)
-#   off               remove the rule (CAKE untouched)
-#   blind             apply a hidden setting from: off + POOL (balanced blocks)
-#   rate <1-10>       log your feel score against the hidden setting
-#   reveal            show the active setting (unblinds this session)
-#   results           per-setting mean / sd / n over BLIND sessions only
-#   status            setting + packet counters (hidden during a blind session)
+# BLIND HARNESS  (compares settings written as  off | N | N:S )
+#   blind             apply a hidden setting from POOL (balanced blocks).
+#   rate <1-10>       log your feel score against the hidden setting.
+#   reveal | results | status
+#   POOL="off 3:0 3:6" sh dup-lab.sh blind    # default: off vs flat-3 vs staggered-3
 #
-# CONFIG (env):  PS5=<ip>   PORT=3659|any   POOL="2 3"   LABDIR=/root/.dup-lab2
-#                WANDEV / GW come from your default route (override if needed)
-# NOTES: IPv4 only. Not persistent across reboot. Needs kmod-nft-dup-inet
-#        (auto-installed via apk). Flow offloading must stay OFF, or established
-#        game packets skip the rule. Replaces dup-lab v1 (IFB version) and removes
-#        its leftovers automatically if it's still active.
+# CONFIG (env):  PS5=<ip>  PORT=3659|any  POOL="off 3:0 3:6"  LABDIR=/root/.dup-lab2
+#                WANDEV / GW taken from the default route (override if needed)
+#
+# !!! VERIFY ON YOUR HARDWARE  !!!
+#   The S=0 path is validated (same as v2). The S>0 path routes each copy through a
+#   per-stage IFB with a netem delay; whether a cloned+delayed packet re-egresses to
+#   EA is kernel-dependent and I could NOT verify it in a sandbox. BEFORE trusting a
+#   staggered setting, run the tcpdump line that 'status' prints and confirm you see
+#   the original plus delayed copies on the WAN, spaced ~S apart. If the copies don't
+#   appear, staggering isn't working on your kernel -- fall back to S=0.
+#
+# NOTES: IPv4 only. Not persistent across reboot. Flow offloading must stay OFF.
+#        Needs kmod-nft-dup-inet, kmod-ifb, kmod-netem, tc-full (auto-installed).
 
 set -f
 PS5="${PS5:-}"
 PORT="${PORT:-3659}"
-POOL="${POOL:-2 3}"
+POOL="${POOL:-off 3:0 3:6}"
 LABDIR="${LABDIR:-/root/.dup-lab2}"
 LANDEV="${LANDEV:-br-lan}"
 LEGACY_STATE="${LEGACY_STATE:-/root/.dup-lab/state}"
 WANDEV="${WANDEV:-}"
 GW="${GW:-}"
 TABLE="duplab"
+MAXCOPIES=5
+MAXSTAG=15
 STATE="$LABDIR/state"
 QUEUE="$LABDIR/blind-queue"
 LOG="$LABDIR/ratings.csv"
@@ -52,7 +61,8 @@ die()   { echo "!! $*" >&2; exit 1; }
 isnum() { case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac; }
 getst() { [ -f "$STATE" ] && sed -n "s/^$1=//p" "$STATE"; }
 rule_active()  { nft list table ip "$TABLE" >/dev/null 2>&1; }
-valid_times()  { isnum "$1" && [ "$1" -ge 2 ] && [ "$1" -le 5 ]; }
+valid_n()  { isnum "$1" && [ "$1" -ge 2 ] && [ "$1" -le "$MAXCOPIES" ]; }
+valid_s()  { isnum "$1" && [ "$1" -ge 0 ] && [ "$1" -le "$MAXSTAG" ]; }
 
 detect_ps5() {
     [ -n "$PS5" ] && return 0
@@ -65,56 +75,77 @@ detect_ps5() {
 
 detect_wan() {
     ROUTE=$(ip route show default 2>/dev/null | head -n 1)
-    [ -n "$WANDEV" ] || WANDEV=$(echo "$ROUTE" | awk '{for (i = 1; i < NF; i++) if ($i == "dev") { print $(i+1); exit }}')
-    [ -n "$GW" ]     || GW=$(echo "$ROUTE" | awk '{for (i = 1; i < NF; i++) if ($i == "via") { print $(i+1); exit }}')
-    [ -n "$WANDEV" ] || die "can't find the WAN device from the default route (set WANDEV=...)"
-    [ -n "$GW" ]     || die "default route has no gateway address (PPPoE?) -- set GW=<next hop> manually"
+    [ -n "$WANDEV" ] || WANDEV=$(echo "$ROUTE" | awk '{for (i=1;i<NF;i++) if ($i=="dev") {print $(i+1); exit}}')
+    [ -n "$GW" ]     || GW=$(echo "$ROUTE" | awk '{for (i=1;i<NF;i++) if ($i=="via") {print $(i+1); exit}}')
+    [ -n "$WANDEV" ] || die "can't find WAN device from default route (set WANDEV=...)"
+    [ -n "$GW" ]     || die "default route has no gateway (PPPoE?) -- set GW=<next hop>"
 }
 
 guards() {
-    if ip link show ifb-lab >/dev/null 2>&1; then
-        die "timing-lab is still active -- run: sh timing-lab.sh off"
-    fi
-    if [ "$(uci -q get firewall.@defaults[0].flow_offloading)" = "1" ]; then
-        die "flow offloading is ON -- established game packets would skip the rule. Turn it off first."
-    fi
+    ip link show ifb-lab >/dev/null 2>&1 && die "timing-lab is active -- run: sh timing-lab.sh off"
+    [ "$(uci -q get firewall.@defaults[0].flow_offloading)" = "1" ] \
+        && die "flow offloading is ON -- game packets would skip the rule. Turn it off first."
+    return 0
 }
 
-legacy_cleanup() {   # remove dup-lab v1 (IFB version) if it's still active
+legacy_cleanup() {
     ip link show ifb-dup >/dev/null 2>&1 || return 0
     tc filter del dev "$LANDEV" parent ffff: protocol ip prio 4920 2>/dev/null
     tc filter del dev "$LANDEV" parent ffff: protocol ip prio 4921 2>/dev/null
-    if grep -q '^created_ingress=1$' "$LEGACY_STATE" 2>/dev/null; then
-        tc qdisc del dev "$LANDEV" ingress 2>/dev/null
-    fi
+    grep -q '^created_ingress=1$' "$LEGACY_STATE" 2>/dev/null && tc qdisc del dev "$LANDEV" ingress 2>/dev/null
     tc qdisc del dev ifb-dup root 2>/dev/null
     ip link del ifb-dup 2>/dev/null
-    sed -i 's/^profile=.*/profile=off/' "$LEGACY_STATE" 2>/dev/null
-    echo "== removed the old dup-lab (IFB version) that was still active"
+    echo "== removed the old dup-lab (IFB v1) that was still active"
 }
 
-probe_dup() {   # check mode: validates in the kernel without creating anything
-    printf 'table ip duplab_probe {\n  chain c {\n    type filter hook postrouting priority 300; policy accept;\n    meta mark 0x7ab1cdef dup to %s device "%s"\n  }\n}\n' \
+stage_dev() { echo "ifb-ds$1"; }
+
+clear_stages() {          # delete all possible per-stage IFBs
+    i=1
+    while [ "$i" -lt "$MAXCOPIES" ]; do
+        D=$(stage_dev "$i")
+        ip link show "$D" >/dev/null 2>&1 && { tc qdisc del dev "$D" root 2>/dev/null; ip link del "$D" 2>/dev/null; }
+        i=$((i + 1))
+    done
+}
+
+ensure_stage() {          # $1=index $2=delay_ms : an IFB whose netem delays the copy
+    D=$(stage_dev "$1")
+    ip link show "$D" >/dev/null 2>&1 || ip link add name "$D" type ifb 2>/dev/null \
+        || die "cannot create $D (kmod-ifb missing?)"
+    ip link set dev "$D" up || die "cannot bring up $D"
+    modprobe sch_netem 2>/dev/null
+    tc qdisc replace dev "$D" root netem delay "$2"ms 2>/dev/null \
+        || die "netem unavailable on $D (apk add kmod-netem tc-full)"
+}
+
+probe_dup() {
+    printf 'table ip duplab_probe {\n chain c {\n  type filter hook postrouting priority 300; policy accept;\n  meta mark 0x7ab1cdef dup to %s device "%s"\n }\n}\n' \
         "$GW" "$WANDEV" | nft -c -f - >/dev/null 2>&1
 }
-
 ensure_dup() {
     if ! probe_dup; then
-        echo "== kernel 'dup' support missing -- installing kmod-nft-dup-inet ..."
+        echo "== installing kmod-nft-dup-inet + kmod-ifb + kmod-netem + tc-full ..."
         apk update >/dev/null 2>&1
-        apk add kmod-nft-dup-inet >/dev/null 2>&1
-        probe_dup || die "nftables dup unavailable. Try: apk add kmod-nft-dup-inet  (or: apk search nft-dup)"
+        apk add kmod-nft-dup-inet kmod-ifb kmod-netem tc-full >/dev/null 2>&1
+        probe_dup || die "nftables dup unavailable. Try: apk add kmod-nft-dup-inet"
     fi
 }
 
-build_ruleset() {   # $1 = times sent
-    DUPS=""; i=1
-    while [ "$i" -lt "$1" ]; do
-        DUPS="$DUPS dup to $GW device \"$WANDEV\""
-        i=$((i + 1))
+build_ruleset() {         # $1=N copies  $2=S stagger-ms  -> RULESET, and stages if S>0
+    N="$1"; S="$2"
+    clear_stages
+    DUPS=""; k=1
+    while [ "$k" -lt "$N" ]; do
+        if [ "$S" -eq 0 ]; then
+            DEV="$WANDEV"
+        else
+            DEV=$(stage_dev "$k")
+            ensure_stage "$k" "$((k * S))"      # copy k delayed by k*S ms (ramp)
+        fi
+        DUPS="$DUPS dup to $GW device \"$DEV\""
+        k=$((k + 1))
     done
-    # matched on the conntrack ORIGINAL tuple, so NAT port changes don't matter;
-    # copies are untracked, so they can never match and be copied again
     M="oifname \"$WANDEV\" ct original ip saddr $PS5 meta l4proto udp"
     if [ "$PORT" = "any" ]; then
         RULES="    $M counter$DUPS"
@@ -130,137 +161,143 @@ $RULES
 }"
 }
 
-teardown() {   # $1 = blind flag to record
+teardown() {              # $1=blind flag
     nft delete table ip "$TABLE" 2>/dev/null
+    clear_stages
     [ -n "$PS5" ] || PS5=$(getst ps5)
-    printf 'profile=off\ntimes=1\nblind=%s\nps5=%s\nwandev=\ngw=\n' "${1:-0}" "$PS5" > "$STATE"
+    printf 'profile=off\nn=1\ns=0\nblind=%s\nps5=%s\nwandev=\ngw=\n' "${1:-0}" "$PS5" > "$STATE"
 }
 
-apply_times() {   # $1 = times sent, $2 = blind flag
-    valid_times "$1" || die "send takes 2-5 (2 = the original plus one copy)"
+apply_cfg() {             # $1=N $2=S $3=blind
+    valid_n "$1" || die "copies must be 2..$MAXCOPIES"
+    valid_s "$2" || die "stagger must be 0..$MAXSTAG ms"
     [ "$PORT" = "any" ] || isnum "$PORT" || die "PORT must be a number or 'any'"
     guards
     legacy_cleanup
     detect_ps5
     detect_wan
     ensure_dup
-    build_ruleset "$1"
+    build_ruleset "$1" "$2"
     nft delete table ip "$TABLE" 2>/dev/null
     if ! printf '%s\n' "$RULESET" | nft -f -; then
         teardown 0
         die "nft rejected the ruleset"
     fi
-    printf 'profile=send-%sx\ntimes=%s\nblind=%s\nps5=%s\nwandev=%s\ngw=%s\n' \
-        "$1" "$1" "${2:-0}" "$PS5" "$WANDEV" "$GW" > "$STATE"
+    if [ "$2" -eq 0 ]; then LBL="send-${1}x"; else LBL="send-${1}x-${2}ms"; fi
+    printf 'profile=%s\nn=%s\ns=%s\nblind=%s\nps5=%s\nwandev=%s\ngw=%s\n' \
+        "$LBL" "$1" "$2" "${3:-0}" "$PS5" "$WANDEV" "$GW" > "$STATE"
+}
+
+apply_entry() {           # $1 = "off" | "N" | "N:S"  $2=blind
+    case "$1" in
+        off) guards; legacy_cleanup; teardown "${2:-0}" ;;
+        *:*) apply_cfg "${1%%:*}" "${1##*:}" "${2:-0}" ;;
+        *)   apply_cfg "$1" 0 "${2:-0}" ;;
+    esac
+}
+
+valid_entry() {
+    case "$1" in
+        off) return 0 ;;
+        *:*) valid_n "${1%%:*}" && valid_s "${1##*:}" ;;
+        *)   valid_n "$1" ;;
+    esac
 }
 
 blind() {
-    for n in $POOL; do
-        valid_times "$n" || die "POOL values must be 2-5 (got '$n')"
-    done
+    for e in $POOL; do valid_entry "$e" || die "POOL entry invalid: '$e' (use off | N | N:S)"; done
     if [ ! -s "$QUEUE" ]; then
         SEED=$(dd if=/dev/urandom bs=16 count=1 2>/dev/null | cksum | cut -d' ' -f1)
-        { echo off; for n in $POOL; do echo "$n"; done; } \
-            | awk -v s="$SEED" 'BEGIN { srand(s) } { print int(rand() * 1000000) "\t" $0 }' \
+        { for e in $POOL; do echo "$e"; done; } \
+            | awk -v s="$SEED" 'BEGIN{srand(s)}{print int(rand()*1000000) "\t" $0}' \
             | sort -n | cut -f2 > "$QUEUE"
     fi
-    ARM=$(head -n 1 "$QUEUE")
-    sed -i '1d' "$QUEUE"
-    case "$ARM" in
-        off) guards; legacy_cleanup; teardown 1 ;;
-        *)   valid_times "$ARM" || die "blind queue corrupt -- rm $QUEUE and retry"
-             apply_times "$ARM" 1 ;;
-    esac
+    ARM=$(head -n 1 "$QUEUE"); sed -i '1d' "$QUEUE"
+    valid_entry "$ARM" || die "blind queue corrupt -- rm $QUEUE and retry"
+    apply_entry "$ARM" 1
     echo "== blind setting applied (hidden). Play, then:  sh dup-lab.sh rate <1-10>"
 }
 
 rate() {
     SC="$1"
     isnum "$SC" && [ "$SC" -ge 1 ] && [ "$SC" -le 10 ] || die "usage: rate <1-10>"
-    P=$(getst profile)
-    [ -n "$P" ] || die "no session recorded -- run blind (or send N) first"
-    if [ "$P" != "off" ] && ! rule_active; then
-        die "recorded setting is not actually active (rebooted?) -- not logging. Run blind again."
-    fi
+    P=$(getst profile); [ -n "$P" ] || die "no session recorded -- run blind (or send N) first"
+    [ "$P" != "off" ] && ! rule_active && die "recorded setting not active (rebooted?) -- run blind again"
     BL=$(getst blind)
     printf '%s,%s,%s,%s\n' "$(date +%s)" "$P" "$SC" "${BL:-0}" >> "$LOG"
-    if [ "$BL" = "1" ]; then
-        echo "== logged ${SC}/10 against the hidden setting."
-    else
-        echo "== logged ${SC}/10 against '$P' (open-label: excluded from results as evidence)."
-    fi
+    [ "$BL" = "1" ] && echo "== logged ${SC}/10 against the hidden setting." \
+        || echo "== logged ${SC}/10 against '$P' (open-label: excluded from results)."
 }
 
 reveal() {
-    P=$(getst profile)
-    [ -n "$P" ] || die "no session recorded"
+    P=$(getst profile); [ -n "$P" ] || die "no session recorded"
     echo "== active setting: $P"
-    if [ "$P" != "off" ] && ! rule_active; then
-        echo "   !! but the rule is not active (rebooted?)"
-    fi
+    [ "$P" != "off" ] && ! rule_active && echo "   !! but the rule is not active (rebooted?)"
     sed -i 's/^blind=1$/blind=0/' "$STATE"
 }
 
 results() {
     [ -s "$LOG" ] || die "no ratings logged yet"
-    echo "== BLIND sessions only (open-label ratings excluded as evidence)"
-    awk -F, '$4 == "1" { n[$2]++; s[$2] += $3; q[$2] += $3 * $3 }
-        END {
-            any = 0
-            for (p in n) {
-                any = 1; m = s[p] / n[p]; v = q[p] / n[p] - m * m; if (v < 0) v = 0
-                printf "  %-10s n=%-3d mean=%5.2f  sd=%4.2f%s\n", p, n[p], m, sqrt(v), (n[p] < 5 ? "   <- n<5: noise" : "")
-            }
-            if (!any) print "  (no blind ratings yet)"
-        }' "$LOG" | sort
-    echo "== Gaps under ~1 point, or any n<5, are mood/form -- not the setting."
-    echo "   off < 2x < 3x     -> redundancy helps, and more helps more."
-    echo "   off < 2x ~ 3x     -> one extra copy is enough."
-    echo "   all about equal   -> your path isn't losing packets; nothing to fix here."
+    echo "== BLIND sessions only (open-label excluded as evidence)"
+    awk -F, '$4=="1"{n[$2]++;s[$2]+=$3;q[$2]+=$3*$3}
+        END{a=0; for(p in n){a=1;m=s[p]/n[p];v=q[p]/n[p]-m*m;if(v<0)v=0;
+            printf "  %-16s n=%-3d mean=%5.2f  sd=%4.2f%s\n",p,n[p],m,sqrt(v),(n[p]<5?"   <- n<5: noise":"")}
+            if(!a)print "  (no blind ratings yet)"}' "$LOG" | sort
+    echo "== Gaps under ~1 pt, or any n<5, are mood/form -- not the setting."
+    echo "   staggered > flat > off  -> bursts were your problem and spacing fixes it"
+    echo "   staggered ~ flat > off  -> loss is isolated; stagger adds nothing, use S=0"
+    echo "   all about equal         -> your path isn't losing packets; nothing to fix"
 }
 
 status() {
     P=$(getst profile)
     if [ "$(getst blind)" = "1" ]; then
         echo "== blind session active -- details hidden. ('reveal' unblinds; 'rate' logs.)"
-        if { [ "$P" = "off" ] && ! rule_active; } || { [ "$P" != "off" ] && rule_active; }; then
-            echo "   rule state: consistent"
-        else
-            echo "   !! rule state doesn't match the session (rebooted?) -- run blind again"
-        fi
+        { [ "$P" = "off" ] && ! rule_active; } || { [ "$P" != "off" ] && rule_active; } \
+            && echo "   rule state: consistent" || echo "   !! rule state mismatch (rebooted?) -- run blind again"
         return 0
     fi
-    echo "== setting: ${P:-none}   ps5: $(getst ps5)   wan: $(getst wandev)   gateway: $(getst gw)   port: $PORT"
-    if [ -n "$P" ] && [ "$P" != "off" ]; then
-        if rule_active; then
-            T=$(getst times)
-            HITS=$(nft list table ip "$TABLE" | awk '/counter packets/ { for (i = 1; i < NF; i++) if ($i == "packets") s += $(i+1) } END { print s + 0 }')
-            echo "   game packets matched: $HITS  (each one left the router ${T} times)"
-            echo "   0 during a match = not matching: wrong PS5 IP / PORT, IPv6, or offloading on."
-            if [ "$PORT" = "any" ]; then F="udp"; else F="udp port $PORT"; fi
-            echo "   See it on the wire:  tcpdump -i $(getst wandev) -n -c 12 $F"
-            echo "   (each packet should appear ${T} times in a row, same length)"
+    echo "== setting: ${P:-none}   ps5: $(getst ps5)   wan: $(getst wandev)   gw: $(getst gw)   port: $PORT"
+    [ -z "$P" ] || [ "$P" = "off" ] && return 0
+    if rule_active; then
+        N=$(getst n); S=$(getst s); W=$(getst wandev)
+        HITS=$(nft list table ip "$TABLE" | awk '/counter packets/{for(i=1;i<NF;i++)if($i=="packets")x+=$(i+1)}END{print x+0}')
+        echo "   game packets matched: $HITS  (each sent ${N}x, stagger ${S}ms)"
+        if [ "$S" -gt 0 ]; then
+            echo "   per-stage delay qdiscs:"
+            k=1; while [ "$k" -lt "$N" ]; do D=$(stage_dev "$k"); tc -s qdisc show dev "$D" 2>/dev/null | head -1 | sed 's/^/     /'; k=$((k+1)); done
+            echo "   !! VERIFY the delayed copies actually egress -- during a match run:"
         else
-            echo "   !! setting recorded but the rule is gone (rebooted?)"
+            echo "   See it on the wire during a match:"
         fi
+        if [ "$PORT" = "any" ]; then F="udp"; else F="udp port $PORT"; fi
+        echo "      tcpdump -i $W -n -ttt -c 20 $F and host $(getst ps5)"
+        if [ "$S" -gt 0 ]; then
+            echo "      -> each input should appear ${N}x: one now, then copies ~${S}ms apart (read the -ttt gaps)."
+            echo "      -> if the copies are missing, S>0 isn't working on your kernel -- fall back to S=0."
+        else
+            echo "      -> each input should appear ${N}x back-to-back, same length."
+        fi
+        echo "   0 matches in a match = wrong PS5 IP / PORT, IPv6, or offloading on."
+    else
+        echo "   !! setting recorded but rule gone (rebooted?)"
     fi
 }
 
 case "$1" in
-    send)
-        apply_times "$2" 0
-        echo "== every PS5 game packet now leaves ${2}x  (copies to gateway $GW via $WANDEV)" ;;
-    dup)
-        apply_times 2 0
-        echo "== every PS5 game packet now leaves 2x  (copies to gateway $GW via $WANDEV)" ;;
-    off)
-        legacy_cleanup
-        teardown 0
-        echo "== duplication removed (CAKE untouched)" ;;
+    send) apply_cfg "$2" "${3:-0}" 0
+          if [ "${3:-0}" -eq 0 ] 2>/dev/null; then
+              echo "== every PS5 game packet now leaves ${2}x back-to-back (copies -> $GW via $WANDEV)"
+          else
+              echo "== every PS5 game packet now leaves ${2}x, copies staggered ${3}ms apart (original instant)"
+              echo "   VERIFY on the wire before trusting it -- see: sh dup-lab.sh status"
+          fi ;;
+    dup)  apply_cfg 2 0 0; echo "== every PS5 game packet now leaves 2x back-to-back" ;;
+    off)  legacy_cleanup; teardown 0; echo "== duplication removed (CAKE untouched)" ;;
     blind)   detect_ps5; blind ;;
     rate)    rate "$2" ;;
     reveal)  reveal ;;
     results) results ;;
     status)  status ;;
-    *)       sed -n '2,38p' "$0"; exit 1 ;;
+    *)       sed -n '2,50p' "$0"; exit 1 ;;
 esac
