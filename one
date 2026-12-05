@@ -1,77 +1,230 @@
 #!/bin/sh
-# phase-pacer.sh -- wire game flow into NFQUEUE (BOTH dirs at postrouting, post-NAT)
-# and run the ctypes pacer. Adds a `test` mode + flow-offload check to fix in=0.
+# rtlane.sh -- the blueprint: the PS5's real-time traffic gets the front lane, both directions
 #
-# Usage:
-#   sh phase-pacer.sh test   # diagnostic: port-less inbound, see if `in` climbs
-#   sh phase-pacer.sh on      # real run, both dirs matched at postrouting
-#   sh phase-pacer.sh off     # tear down
+# ONE file owns the whole path. It calls no other script and needs none.
+#   upload   CAKE on the WAN with your rates and rtt. The PS5's real-time
+#            traffic (UDP, minus DNS / time sync / QUIC) is marked EF and its
+#            connection labeled.
+#   download its own IFB + CAKE. One ingress chain copies the label onto each
+#            arriving packet and hands it to that CAKE: labeled -> Voice lane,
+#            everything else -> Best Effort (marks from the internet ignored).
+#   timing   set once, held until 'off'. Nothing changes during a match.
+#   SQM      switched off (and kept off) while this runs; 'off' restores it.
+#
+# USE
+#   sh rtlane.sh on [DL_kbit UL_kbit RTT]   defaults 120000 80000 1 (RTT in ms, or e.g. 500us)
+#   sh rtlane.sh status
+#   sh rtlane.sh off                       removes everything, restores SQM + flow offloading
+#   After a reboot: run 'on' again (or 'off' to hand the router back to SQM).
+# CONFIG (env): PS5=<ip>  WAN=<wan device>  EXCLUDE="53, 123, 443"
 
-HOST="192.168.10.50"; GP="3659"; QNUM="0"; TABLE="phasepacer"
-DIR="$(dirname "$0")"
+SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+D="${RTDIR:-/root/.rtlane}"; REC="$D/record"
+OD="${OTHERDIR:-/root/.rtlane-m}"
+TABLE=rtlane; IFB=ifb-rt; OTABLE=rtlanem; OIFB=ifb-rtm
+EH=7a11:; IH=7a10:                       # our CAKE handles: upload, download
+LABEL=0x4700; LMASK=0xff00               # one byte of the connection mark
+EXCLUDE="${EXCLUDE:-53, 123, 443}"
+LEASES="${LEASES:-/tmp/dhcp.leases}"
+SQM_INIT="${SQM_INIT:-/etc/init.d/sqm}"; FW_INIT="${FW_INIT:-/etc/init.d/firewall}"
+SYSMOD="${SYSMOD:-/sys/module}"; MODDIR="${MODDIR:-/lib/modules/$(uname -r)}"
 
-offload_check(){
-    if nft list ruleset 2>/dev/null | grep -qi "flow.*offload\|offload.*flow"; then
-        echo "*** WARNING: flow offloading appears ENABLED. This BYPASSES nft hooks" >&2
-        echo "    and is the likely cause of in=0. Disable it: LuCI > Network >" >&2
-        echo "    Firewall > uncheck 'Software flow offloading', then retry." >&2
-        echo "    (continuing anyway, but inbound may stay 0 until offload is off)" >&2
+die()   { echo "!! $*" >&2; exit 1; }
+isnum() { case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac; }
+getr()  { sed -n "s/^$1=//p" "$REC" 2>/dev/null | head -n 1; }
+setr()  { mkdir -p "$D" && { grep -v "^$1=" "$REC" 2>/dev/null; echo "$1=$2"; } > "$REC.tmp" && mv "$REC.tmp" "$REC"; }
+valid_ip() { echo "$1" | awk -F. 'NF!=4{exit 1} {for(i=1;i<=4;i++) if($i!~/^[0-9]+$/ || $i>255) exit 1}'; }
+
+rtt_arg() {      # 1 -> 1ms, 2ms -> 2ms, 500us -> 500us
+    case "$1" in
+        *us) isnum "${1%us}" && [ "${1%us}" -gt 0 ] && echo "$1" ;;
+        *ms) isnum "${1%ms}" && [ "${1%ms}" -gt 0 ] && echo "$1" ;;
+        *)   isnum "$1" && [ "$1" -gt 0 ] && echo "${1}ms" ;;
+    esac
+}
+
+find_wan() {
+    [ -n "$WAN" ] || WAN=$(getr wan)
+    [ -n "$WAN" ] && ip link show "$WAN" >/dev/null 2>&1 || WAN=$(ip -4 route show default 2>/dev/null \
+        | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}')
+    [ -n "$WAN" ] || die "couldn't find the WAN device -- run with WAN=<device>"
+    case "$WAN" in wg*|tun*|tap*|ifb*) die "the default route goes through $WAN (a tunnel/virtual device) -- run with WAN=<your physical WAN device>" ;; esac
+    ip link show "$WAN" >/dev/null 2>&1 || die "WAN device $WAN doesn't exist"
+}
+
+find_ps5() {
+    if [ -z "$PS5" ] && [ -f "$LEASES" ]; then
+        PS5=$(awk 'tolower($4) ~ /ps5|playstation/ {print $3; exit}' "$LEASES")
+    fi
+    [ -n "$PS5" ] || PS5=$(getr ps5)
+    [ -n "$PS5" ] || die "PS5 IP not found -- run with PS5=192.168.x.x"
+    valid_ip "$PS5" || die "PS5 '$PS5' isn't an IPv4 address"
+}
+
+have_mod() { [ -d "$SYSMOD/$1" ] || [ -n "$(find "$MODDIR" -name "$1.ko" 2>/dev/null | head -n 1)" ]; }
+
+others() {       # one owner per path: refuse instead of stacking
+    nft list table inet "$OTABLE" >/dev/null 2>&1 || ip link show "$OIFB" >/dev/null 2>&1 \
+        || [ "$(sed -n 's/^state=//p' "$OD/record" 2>/dev/null)" = on ] \
+        && die "rtlane-m.sh is on -- run: sh rtlane-m.sh off"
+    nft list table inet gall >/dev/null 2>&1 && die "gall.sh is on -- run: sh gall.sh off"
+    [ -f /tmp/matchguard/pid ] && kill -0 "$(cat /tmp/matchguard/pid)" 2>/dev/null \
+        && die "matchguard is running -- run: sh matchguard.sh stop"
+    ip link show ifb-lab >/dev/null 2>&1 && die "timing-lab is on -- run: sh timing-lab.sh off"
+    nft list table ip duplab >/dev/null 2>&1 && die "dup-lab is on -- run: sh dup-lab.sh off"
+    return 0
+}
+
+# ---- take the path over from SQM / flow offloading (recorded, so 'off' can undo) ----
+own() {
+    if [ -x "$SQM_INIT" ]; then
+        Q=$(uci -q show sqm 2>/dev/null | sed -n "s/^sqm\.\([^.]*\)\.enabled='1'$/\1/p" | tr '\n' ' ')
+        if [ -n "$Q" ]; then
+            setr sqm_queues "$Q"
+            "$SQM_INIT" stop >/dev/null 2>&1
+            for s in $Q; do uci -q set "sqm.$s.enabled=0"; done
+            uci commit sqm
+        fi
+    fi
+    O=$(uci -q get firewall.@defaults[0].flow_offloading); OH=$(uci -q get firewall.@defaults[0].flow_offloading_hw)
+    if [ "$O" = 1 ] || [ "$OH" = 1 ]; then
+        setr offload "${O:-0}"; setr offload_hw "${OH:-0}"
+        uci -q set firewall.@defaults[0].flow_offloading=0
+        uci -q set firewall.@defaults[0].flow_offloading_hw=0
+        uci commit firewall; "$FW_INIT" reload >/dev/null 2>&1
+    fi
+}
+give_back() {
+    Q=$(getr sqm_queues)
+    if [ -n "$Q" ]; then
+        for s in $Q; do uci -q set "sqm.$s.enabled=1"; done
+        uci commit sqm
+        "$SQM_INIT" start >/dev/null 2>&1 || echo "!! SQM didn't start -- run: $SQM_INIT start"
+        setr sqm_queues ""
+    fi
+    O=$(getr offload); OH=$(getr offload_hw)
+    if [ -n "$O$OH" ]; then
+        uci -q set firewall.@defaults[0].flow_offloading="${O:-0}"
+        uci -q set firewall.@defaults[0].flow_offloading_hw="${OH:-0}"
+        uci commit firewall; "$FW_INIT" reload >/dev/null 2>&1
+        setr offload ""; setr offload_hw ""
     fi
 }
 
-# diagnostic: match inbound by ADDRESS ONLY (no port) at postrouting (post-NAT).
-# if `in` climbs -> hook+address correct, only the port assumption was wrong.
-wire_test(){
-    nft delete table ip "$TABLE" 2>/dev/null
-    nft -f - <<EOF || return 1
-table ip $TABLE {
-    chain post {
-        type filter hook postrouting priority 0; policy accept;
-        ip saddr $HOST udp sport $GP counter queue num $QNUM
-        ip daddr $HOST counter queue num $QNUM
-    }
-}
-EOF
+# ---- remove only what is ours (safe to run any time) ---------------------------------
+teardown() {
+    W=${WAN:-$(getr wan)}
+    if [ -n "$W" ]; then
+        tc filter show dev "$W" parent ffff: 2>/dev/null | grep -q ctinfo && tc qdisc del dev "$W" ingress 2>/dev/null
+        tc qdisc show dev "$W" 2>/dev/null | grep -q "cake $EH" && tc qdisc del dev "$W" root 2>/dev/null
+    fi
+    ip link show "$IFB" >/dev/null 2>&1 && ip link del "$IFB" 2>/dev/null
+    nft delete table inet "$TABLE" 2>/dev/null
     return 0
 }
 
-# real: both directions, port-constrained, at postrouting (post-NAT addresses visible)
-wire_on(){
-    nft delete table ip "$TABLE" 2>/dev/null
-    nft -f - <<EOF || return 1
-table ip $TABLE {
-    chain post {
-        type filter hook postrouting priority 0; policy accept;
-        ip saddr $HOST udp sport $GP counter queue num $QNUM
-        ip daddr $HOST udp dport $GP counter queue num $QNUM
-    }
+fail() {
+    echo "!! $1 failed -- undoing everything" >&2
+    teardown; give_back
+    setr state off; exit 1
+}
+
+apply() {
+    # upload: our CAKE, then the rule that marks + labels the PS5's real-time traffic
+    tc qdisc replace dev "$WAN" root handle "$EH" cake bandwidth "${UL}kbit" rtt "$RTT" \
+        diffserv3 nat dual-srchost overhead 44 || fail "upload CAKE"
+    nft -f - <<EOF || fail "PS5 rule"
+table inet $TABLE {
+  chain post {
+    type filter hook postrouting priority 0; policy accept;
+    oifname "$WAN" ip saddr $PS5 meta l4proto udp udp dport != { $EXCLUDE } counter ip dscp set ef ct mark set ct mark and 0xffff00ff or $LABEL
+  }
 }
 EOF
+    # download: build the shaper + lanes first, THEN start sending traffic to it
+    ip link add "$IFB" type ifb 2>/dev/null; ip link set "$IFB" up || fail "IFB device"
+    tc qdisc replace dev "$IFB" root handle "$IH" cake bandwidth "${DL}kbit" rtt "$RTT" \
+        diffserv3 nat dual-dsthost ingress wash overhead 44 || fail "download CAKE"
+    tc filter add dev "$IFB" parent "$IH" protocol all prio 1 handle "$LABEL/$LMASK" fw \
+        action skbedit priority "${IH}3" || fail "download lane filter"
+    tc filter add dev "$IFB" parent "$IH" protocol all prio 2 u32 match u32 0 0 \
+        action skbedit priority "${IH}2" || fail "download catch-all filter"
+    tc qdisc add dev "$WAN" handle ffff: ingress || fail "WAN ingress hook"
+    tc filter add dev "$WAN" parent ffff: protocol all prio 1 u32 match u32 0 0 \
+        action ctinfo cpmark "$LMASK" pipe action mirred egress redirect dev "$IFB" \
+        || fail "label copy + redirect (is kmod-sched-ctinfo installed?)"
+}
+
+verify() {
+    tc qdisc show dev "$WAN" 2>/dev/null | grep -q "cake $EH" || return 1
+    tc qdisc show dev "$IFB" 2>/dev/null | grep "cake $IH" | grep -q diffserv3 || return 1
+    tc filter show dev "$WAN" parent ffff: 2>/dev/null | grep -q ctinfo || return 1
+    tc filter show dev "$IFB" parent "$IH" 2>/dev/null | grep -q fw || return 1
+    nft list table inet "$TABLE" >/dev/null 2>&1 || return 1
+}
+
+on() {
+    DL=${1:-$(getr dl)}; DL=${DL:-120000}
+    UL=${2:-$(getr ul)}; UL=${UL:-80000}
+    RR=${3:-$(getr rtt)}; RR=${RR:-1}
+    isnum "$DL" && [ "$DL" -ge 1000 ] || die "download must be kbit, e.g. 120000"
+    isnum "$UL" && [ "$UL" -ge 1000 ] || die "upload must be kbit, e.g. 80000"
+    RTT=$(rtt_arg "$RR") || true; [ -n "$RTT" ] || die "rtt must be like 1, 2ms or 500us"
+    case "$EXCLUDE" in *[!0-9,\ ]*|'') die "EXCLUDE must be ports like \"53, 123, 443\"" ;; esac
+    find_wan; find_ps5; others
+    have_mod act_ctinfo || die "act_ctinfo not found -- run: apk add kmod-sched-ctinfo   (nothing was changed)"
+    teardown                                            # clean re-apply of our own pieces
+    own
+    tc qdisc show dev "$WAN" ingress 2>/dev/null | grep -q ingress \
+        && fail "something else owns the WAN ingress hook (not SQM, not us) -- check: tc qdisc show dev $WAN"
+    apply
+    verify || fail "verification"
+    setr state on; setr dl "$DL"; setr ul "$UL"; setr rtt "$RR"; setr wan "$WAN"; setr ps5 "$PS5"
+    [ "$QUIET" = 1 ] && return 0
+    echo "== rtlane on: PS5 $PS5 via $WAN, ${DL}/${UL} kbit, rtt $RTT -- verified"
+    echo "   front lane = the PS5's real-time traffic, both directions; nothing changes during play"
+    [ -n "$(getr sqm_queues)" ] && echo "   SQM is off while this runs ('off' brings it back)"
+}
+
+status() {
+    if [ "$(getr state)" != on ]; then echo "== rtlane: off"; return 0; fi
+    WAN=$(getr wan); PS5=$(getr ps5)
+    echo "== rtlane: on -- PS5 $PS5, WAN $WAN, $(getr dl)/$(getr ul) kbit, rtt $(rtt_arg "$(getr rtt)")"
+    if ! verify; then
+        echo "!! recorded as on, but the router doesn't show it (reboot or WAN restart?)"
+        echo "   run: sh rtlane.sh on    (or: sh rtlane.sh off  to hand the router back to SQM)"
+        return 0
+    fi
+    echo "   live: $(tc qdisc show dev "$WAN" | grep -o 'rtt [^ ]*' | head -n 1) upload, $(tc qdisc show dev "$IFB" | grep -o 'rtt [^ ]*' | head -n 1) download"
+    N=$(nft list table inet "$TABLE" 2>/dev/null | awk '/counter/{for(i=1;i<NF;i++) if($i=="packets") print $(i+1)}' | head -n 1)
+    echo "   PS5 real-time packets marked so far: ${N:-0}"
+    VU=$(tc -s qdisc show dev "$WAN" 2>/dev/null | awk '$1=="pkts"{print $NF; exit}')
+    VD=$(tc -s qdisc show dev "$IFB" 2>/dev/null | awk '$1=="pkts"{print $NF; exit}')
+    echo "   Voice-lane packets: upload ${VU:-?}, download ${VD:-?}"
+    [ -n "$(getr sqm_queues)" ] && echo "   SQM: off while this runs"
     return 0
 }
 
-launch(){
-    modprobe nfnetlink_queue 2>/dev/null; modprobe nft_queue 2>/dev/null
-    python3 -c "import ctypes; ctypes.CDLL('/usr/lib/libnetfilter_queue.so.1')" 2>/dev/null \
-        || { echo "ERROR: can't load libnetfilter_queue.so.1"; exit 1; }
-    offload_check
-    trap 'nft delete table ip "$TABLE" 2>/dev/null; echo; echo "torn down."; exit 0' INT TERM
-    echo "running. WATCH: in= should climb now. Then watch lock= (>=0.6 = real tick)." >&2
-    PHASE_HOST="$HOST" PHASE_PORT="$GP" PHASE_QNUM="$QNUM" python3 "$DIR/phase-pacer-ctypes.py"
-    nft delete table ip "$TABLE" 2>/dev/null
+off() {
+    WAN=$(getr wan)
+    [ -n "$WAN" ] || WAN=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}')
+    LIVE=0
+    nft list table inet "$TABLE" >/dev/null 2>&1 && LIVE=1
+    ip link show "$IFB" >/dev/null 2>&1 && LIVE=1
+    if [ ! -f "$REC" ] && [ "$LIVE" = 0 ]; then echo "== rtlane: nothing to undo"; return 0; fi
+    NOREC=0; [ -f "$REC" ] || NOREC=1
+    teardown; give_back
+    setr state off
+    echo "== rtlane off: our CAKE, filters and rule removed; SQM and flow offloading restored as they were"
+    if [ "$NOREC" = 1 ]; then
+        echo "!! the record was missing, so there was nothing saved to restore. If you use SQM,"
+        echo "   re-enable your queue in /etc/config/sqm (enabled '1'), then: /etc/init.d/sqm restart"
+    fi
 }
 
 case "$1" in
-    test )
-        wire_test || { echo "nft wiring failed"; nft delete table ip "$TABLE" 2>/dev/null; exit 1; }
-        echo "TEST MODE: inbound matched by ADDRESS ONLY (no port). If in= climbs," >&2
-        echo "the hook+address are right and only the port was wrong. Ctrl-C to stop." >&2
-        launch ;;
-    on )
-        wire_on || { echo "nft wiring failed"; nft delete table ip "$TABLE" 2>/dev/null; exit 1; }
-        echo "ON: both directions at postrouting, port $GP. Ctrl-C to stop & tear down." >&2
-        launch ;;
-    off )
-        nft delete table ip "$TABLE" 2>/dev/null && echo "torn down." || echo "(not active)" ;;
-    * ) echo "usage: sh phase-pacer.sh [test|on|off]" ;;
+    on)      shift; on "$@" ;;
+    off)     off ;;
+    status)  status ;;
+    *)       sed -n '2,34p' "$0" | grep -v '^#[MB]-' ; exit 1 ;;
 esac
