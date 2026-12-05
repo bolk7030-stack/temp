@@ -19,9 +19,16 @@
 #
 #   PRIO=dscp (default, what v1 used and felt best) | PRIO=internal (v2 method)
 #   sh gall.sh status | off      (off == rung 0)
-# CONFIG (env): PS5=<ip>  PORT=3659
+# MATCHING: by the PS5's IP, not by port -- everything the PS5 sends/receives.
+#   Trade-off: PS5 downloads (updates, store) also ride the front lane. CAKE caps
+#   its front lane's share, so they can't starve the house, but a big PS5 download
+#   DURING a match competes with the game inside that lane. Pause downloads to play.
+# Rung 1.5 needs:  apk add kmod-sched-ctinfo   (copies the connection label back
+#   onto returning packets before NAT -- the only way to know they're the PS5's)
+# CONFIG (env): PS5=<ip>
 
-PS5="${PS5:-}"; PORT="${PORT:-3659}"; PRIO="${PRIO:-dscp}"
+PS5="${PS5:-}"; PRIO="${PRIO:-dscp}"
+CTMARK=0x4700; CTMASK=0xff00     # our connection label (one byte, leaves others' marks alone)
 TABLE=gall; STATEF=/tmp/gall.state
 
 die()   { echo "!! $*" >&2; exit 1; }
@@ -44,7 +51,6 @@ need_ps5() {
         PS5=$(awk 'tolower($4) ~ /ps5|playstation/ {print $3; exit}' /tmp/dhcp.leases)
     fi
     [ -n "$PS5" ] || die "PS5 IP not found -- run with PS5=192.168.x.x"
-    isnum "$PORT" || die "PORT must be a number"
 }
 # conflicts: these all act on the same packets -- run one system at a time
 others_off() {
@@ -70,25 +76,42 @@ rule() {
 table inet $TABLE {
   chain prio {
     type filter hook postrouting priority 0; policy accept;
-    ip saddr $PS5 udp dport $PORT counter $ACT
-    ip saddr $PS5 udp sport $PORT udp dport != $PORT counter $ACT
+    ip saddr $PS5 counter $ACT ct mark set ct mark and 0xffff00ff or $CTMARK
   }
 }
 EOF
 }
 
-# download side: CAKE on the download path runs before the firewall sees packets,
-# so this is a tc filter on that CAKE: replies FROM the game port -> Voice lane.
-FPRIO=47   # our filter's slot; nothing else uses it
+# download side: returning packets hit CAKE before NAT, still addressed to the
+# router's public IP. So: (1) the upload rule labels every PS5 connection,
+# (2) on WAN arrival, ctinfo copies that label onto the packet, (3) a filter on
+# the download CAKE sends labeled packets to the front (Voice) lane.
+IPRIO=2    # our WAN-ingress slot: must run before SQM's redirect filter
+FPRIO=47   # our slot on the download CAKE
 down_on() {
     [ -n "$ILINE" ] || die "no CAKE on $INDEV (download side) -- is SQM ingress shaping on?"
     case "$IHANDLE" in *:) ;; *) die "couldn't read download-side CAKE handle" ;; esac
     [ "$ITIN" -gt 0 ] || die "download CAKE is besteffort (one lane) -- nothing to prioritize into"
-    tc filter add dev "$INDEV" parent "$IHANDLE" protocol ip prio "$FPRIO" u32 \
-        match ip protocol 17 0xff match ip sport "$PORT" 0xffff \
-        action skbedit priority "${IHANDLE}${ITIN}" || die "tc rejected the download filter"
+    PRIOS=$(tc filter show dev "$WANDEV" parent ffff: 2>/dev/null | awk '{for(i=1;i<NF;i++)if($i=="pref"){print $(i+1)}}' | sort -un)
+    for p in $PRIOS; do
+        [ "$p" -eq "$IPRIO" ] && die "WAN ingress slot $IPRIO already taken -- not touching it"
+        [ "$p" -lt "$IPRIO" ] && die "SQM's redirect sits at pref $p, before our slot -- label would arrive too late"
+    done
+    tc filter add dev "$WANDEV" parent ffff: protocol all prio "$IPRIO" u32 match u32 0 0 \
+        action ctinfo cpmark "$CTMASK" continue \
+        || { reset_quiet; die "ctinfo not available -- run: apk add kmod-sched-ctinfo"; }
+    tc filter add dev "$INDEV" parent "$IHANDLE" protocol all prio "$FPRIO" u32 \
+        match mark "$CTMARK" "$CTMASK" \
+        action skbedit priority "${IHANDLE}${ITIN}" \
+        || { reset_quiet; die "tc rejected the download-lane filter"; }
 }
-down_off() { [ -n "$IHANDLE" ] && tc filter del dev "$INDEV" parent "$IHANDLE" prio "$FPRIO" 2>/dev/null; return 0; }
+down_off() {
+    tc filter show dev "$WANDEV" parent ffff: prio "$IPRIO" 2>/dev/null | grep -q ctinfo \
+        && tc filter del dev "$WANDEV" parent ffff: prio "$IPRIO" 2>/dev/null
+    [ -n "$IHANDLE" ] && tc filter del dev "$INDEV" parent "$IHANDLE" prio "$FPRIO" 2>/dev/null
+    return 0
+}
+reset_quiet() { nft delete table inet "$TABLE" 2>/dev/null; down_off; }
 
 reset() { nft delete table inet "$TABLE" 2>/dev/null; down_off; shape 100; }
 
