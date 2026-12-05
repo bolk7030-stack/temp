@@ -1,139 +1,180 @@
 #!/bin/sh
-# gall.sh -- built on Gall's Law instead of Meadows:
-#   "A complex system that works is invariably found to have evolved from a
-#    simple system that worked."   + via negativa: improve by REMOVING parts.
+# evolve.sh -- the config isn't designed, it's EVOLVED between matches, then frozen.
 #
-# So: NOTHING moves during a match. No detection, no loop, no pings, no holds,
-# no mid-match changes. You set the network once, before you play, and it stays
-# exactly that way. If this feels as good as matchguard v1 (your best session),
-# the moving parts were the shake. Then you grow it back ONE piece at a time,
-# and keep only the steps that were felt.
+# Meadows #4 read as evolution (not automation): variety (one-step variations of
+# your current best setup), experimentation (blind back-to-back match pairs), and
+# selection (your verdict). It converges to ONE static config -- which gall.sh
+# holds -- and then stops. Nothing ever changes DURING a match.
 #
-# THE LADDER (climb one rung per few sessions; step back down if it gets worse)
-#   sh gall.sh rung 0           nothing: plain CAKE, exactly your old baseline
-#   sh gall.sh rung 1           + game goes first in line, UPLOAD (your inputs out)
-#   sh gall.sh rung 1.5         + game goes first on DOWNLOAD too (what you see:
-#                                 other players, the ball, whether a tackle landed)
-#   sh gall.sh rung 2 [pct]     + fixed tighter speed limit (default 85%), static
-#   rung 3 = matchguard-v1.sh   + automatic loop (only if busy nights still hurt)
+#   #4  evolution     champion + one-step challengers; winners become the new base
+#   #6  information   you compare two matches ("which had fewer moments where the
+#                     game didn't follow you?") instead of scoring one -- back-to-back
+#                     pairs share the same night, server and house load
+#   #7  reinforcing   success to the successful: each winner is the base the next
+#                     variations grow from
+#   #8  balancing     incumbent advantage: "same" keeps the champion, a challenger
+#                     must win WINS comparisons in a row -- noise can't drift you
+#   #9  delays        decisions only between matches, never mid-match
+#   #3  goal          the goal is to CONVERGE and stop, not to keep tweaking
+#   #12 the output    a plain config. Low rank as a number, high rank in how it's chosen.
 #
-#   PRIO=dscp (default, what v1 used and felt best) | PRIO=internal (v2 method)
-#   sh gall.sh status | off      (off == rung 0)
-# MATCHING: by the PS5's IP, not by port -- everything the PS5 sends/receives.
-#   Trade-off: PS5 downloads (updates, store) also ride the front lane. CAKE caps
-#   its front lane's share, so they can't starve the house, but a big PS5 download
-#   DURING a match competes with the game inside that lane. Pause downloads to play.
-# Rung 1.5 needs:  apk add kmod-sched-ctinfo   (copies the connection label back
-#   onto returning packets before NAT -- the only way to know they're the PS5's)
-# CONFIG (env): PS5=<ip>
+# HOW TO USE (between matches only)
+#   sh evolve.sh next              sets up the next match of a comparison (hidden)
+#   ...play ONE full match...
+#   sh evolve.sh next              sets up the second match
+#   ...play ONE full match...
+#   sh evolve.sh verdict first|second|same
+#                                  which match had FEWER moments where the game
+#                                  didn't follow your input? Unsure -> same.
+#   sh evolve.sh status | reopen | reset
+#
+# CONFIG (env): PS5=<ip>  WINS=2 (wins in a row a challenger needs)
+#   START=1:dscp (first champion: your best-known setup)  GALL=/path/gall.sh
 
-PS5="${PS5:-}"; PRIO="${PRIO:-dscp}"
-CTMARK=0x4700; CTMASK=0xff00     # our connection label (one byte, leaves others' marks alone)
-TABLE=gall; STATEF=/tmp/gall.state
+HERE=$(cd "$(dirname "$0")" && pwd)
+GALL="${GALL:-$HERE/gall.sh}"
+WINS="${WINS:-2}"; START="${START:-1:dscp}"
+D="${EVODIR:-/root/.evolve}"; ST="$D/state"; TABU="$D/tabu"; HIST="$D/history"
+[ -n "$PS5" ] && export PS5
 
 die()   { echo "!! $*" >&2; exit 1; }
 isnum() { case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac; }
+log()   { echo "$(date '+%m-%d %H:%M') $*" >> "$HIST"; }
+[ -f "$GALL" ] || die "gall.sh not found next to evolve.sh (or set GALL=/path/gall.sh)"
+isnum "$WINS" && [ "$WINS" -ge 1 ] && [ "$WINS" -le 5 ] || die "WINS must be 1..5"
+mkdir -p "$D" || die "cannot create $D"
 
-cfg() {
-    WANDEV=$(uci -q get sqm.@queue[0].interface); UL=$(uci -q get sqm.@queue[0].upload)
-    DL=$(uci -q get sqm.@queue[0].download); INDEV="ifb4$WANDEV"
-    [ -n "$WANDEV" ] && isnum "$UL" && isnum "$DL" || die "no SQM queue found (run setup-cake.sh first)"
-    QLINE=$(tc qdisc show dev "$WANDEV" 2>/dev/null | grep -m1 cake)
-    [ -n "$QLINE" ] || die "CAKE not active on $WANDEV"
-    CHANDLE=$(echo "$QLINE" | awk '{print $3}')
-    case "$QLINE" in *diffserv4*) VTIN=4 ;; *diffserv8*) VTIN=8 ;; *besteffort*) VTIN=0 ;; *) VTIN=3 ;; esac
-    ILINE=$(tc qdisc show dev "$INDEV" 2>/dev/null | grep -m1 cake)
-    IHANDLE=$(echo "$ILINE" | awk '{print $3}')
-    case "$ILINE" in *diffserv4*) ITIN=4 ;; *diffserv8*) ITIN=8 ;; *besteffort*) ITIN=0 ;; *) ITIN=3 ;; esac
-}
-need_ps5() {
-    if [ -z "$PS5" ] && [ -f /tmp/dhcp.leases ]; then
-        PS5=$(awk 'tolower($4) ~ /ps5|playstation/ {print $3; exit}' /tmp/dhcp.leases)
-    fi
-    [ -n "$PS5" ] || die "PS5 IP not found -- run with PS5=192.168.x.x"
-}
-# conflicts: these all act on the same packets -- run one system at a time
-others_off() {
-    [ -f /tmp/matchguard/pid ] && kill -0 "$(cat /tmp/matchguard/pid)" 2>/dev/null \
-        && die "matchguard is running -- stop it first: sh matchguard.sh stop"
-    ip link show ifb-lab >/dev/null 2>&1 && die "timing-lab is on -- sh timing-lab.sh off"
-    nft list table ip duplab >/dev/null 2>&1 && die "dup-lab is on -- sh dup-lab.sh off"
-    return 0
-}
+# ---- genomes: 0 | 1:<prio> | 1.5:<prio> | 2:<prio>:<cap> ------------------------
+parse() { R=${1%%:*}; P=; C=
+          case "$1" in *:*) rest=${1#*:}; P=${rest%%:*}; case "$rest" in *:*) C=${rest#*:} ;; esac ;; esac; }
+valid() { parse "$1"
+          case "$R" in 0) [ "$1" = 0 ] ;; 1|1.5) case "$P" in dscp|internal) [ -z "$C" ] ;; *) false ;; esac ;;
+                   2) case "$P" in dscp|internal) isnum "$C" && [ "$C" -ge 75 ] && [ "$C" -le 90 ] ;; *) false ;; esac ;;
+                   *) false ;; esac; }
+human() { parse "$1"
+          case "$R" in 0) echo "rung 0 (plain CAKE)" ;; 2) echo "rung 2, $P, cap ${C}%" ;; *) echo "rung $R, $P" ;; esac; }
+flip()  { [ "$1" = dscp ] && echo internal || echo dscp; }
 
-shape() { tc qdisc change dev "$WANDEV" root cake bandwidth "$((UL * $1 / 100))kbit" || die "upload shaping change failed"
-          tc qdisc change dev "$INDEV"  root cake bandwidth "$((DL * $1 / 100))kbit" || die "download shaping change failed"; }
-
-rule() {
-    case "$PRIO" in
-        dscp)     ACT="ip dscp set ef" ;;
-        internal) case "$CHANDLE" in *:) ;; *) die "couldn't read CAKE's handle -- use PRIO=dscp" ;; esac
-                  [ "$VTIN" -gt 0 ] || die "CAKE is besteffort (one lane) -- nothing to prioritize into"
-                  ACT="meta priority set ${CHANDLE}${VTIN}" ;;
-        *) die "PRIO must be dscp or internal" ;;
+# one-step neighbours: one rung up/down, flip the priority method, cap +/-5
+neighbours() {
+    parse "$1"; PP=${P:-dscp}
+    case "$R" in
+        0)   echo "1:dscp" ;;
+        1)   echo "0"; echo "1.5:$PP"; echo "1:$(flip "$PP")" ;;
+        1.5) echo "1:$PP"; echo "2:$PP:85"; echo "1.5:$(flip "$PP")" ;;
+        2)   echo "1.5:$PP"; echo "2:$(flip "$PP"):$C"
+             [ $((C - 5)) -ge 75 ] && echo "2:$PP:$((C - 5))"
+             [ $((C + 5)) -le 90 ] && echo "2:$PP:$((C + 5))" ;;
     esac
-    nft -f - <<EOF || die "nft rejected the rule"
-table inet $TABLE {
-  chain prio {
-    type filter hook postrouting priority 0; policy accept;
-    ip saddr $PS5 counter $ACT ct mark set ct mark and 0xffff00ff or $CTMARK
-  }
-}
-EOF
 }
 
-# download side: returning packets hit CAKE before NAT, still addressed to the
-# router's public IP. So: (1) the upload rule labels every PS5 connection,
-# (2) on WAN arrival, ctinfo copies that label onto the packet, (3) a filter on
-# the download CAKE sends labeled packets to the front (Voice) lane.
-IPRIO=2    # our WAN-ingress slot: must run before SQM's redirect filter
-FPRIO=47   # our slot on the download CAKE
-down_on() {
-    [ -n "$ILINE" ] || die "no CAKE on $INDEV (download side) -- is SQM ingress shaping on?"
-    case "$IHANDLE" in *:) ;; *) die "couldn't read download-side CAKE handle" ;; esac
-    [ "$ITIN" -gt 0 ] || die "download CAKE is besteffort (one lane) -- nothing to prioritize into"
-    PRIOS=$(tc filter show dev "$WANDEV" parent ffff: 2>/dev/null | awk '{for(i=1;i<NF;i++)if($i=="pref"){print $(i+1)}}' | sort -un)
-    for p in $PRIOS; do
-        [ "$p" -eq "$IPRIO" ] && die "WAN ingress slot $IPRIO already taken -- not touching it"
-        [ "$p" -lt "$IPRIO" ] && die "SQM's redirect sits at pref $p, before our slot -- label would arrive too late"
+apply() {   # quiet; returns gall's status
+    parse "$1"
+    case "$R" in
+        0) sh "$GALL" off >/dev/null 2>&1 ;;
+        2) PRIO="$P" sh "$GALL" rung 2 "$C" >/dev/null 2>&1 ;;
+        *) PRIO="$P" sh "$GALL" rung "$R" >/dev/null 2>&1 ;;
+    esac
+}
+
+seed() { dd if=/dev/urandom bs=8 count=1 2>/dev/null | cksum | cut -d' ' -f1; }
+shuffle() { awk -v s="$(seed)" 'BEGIN{srand(s)}{print int(rand()*1000000) "\t" $0}' | sort -n | cut -f2; }
+
+load() {
+    if [ -f "$ST" ]; then . "$ST"; else
+        valid "$START" || die "START '$START' isn't a valid setup"
+        champ=$START; chall=; wins=0; chslot=0; slot=0; conv=0
+        : > "$TABU"; log "start: champion = $(human "$champ")"; save
+    fi
+}
+save() { printf 'champ=%s\nchall=%s\nwins=%s\nchslot=%s\nslot=%s\nconv=%s\n' \
+             "$champ" "$chall" "$wins" "$chslot" "$slot" "$conv" > "$ST"; }
+
+pick() {    # first untried neighbour, random order; empty = nothing left to try
+    for t in $(neighbours "$champ" | shuffle); do
+        [ "$t" = "$champ" ] && continue
+        grep -qx "$t" "$TABU" 2>/dev/null && continue
+        echo "$t"; return
     done
-    tc filter add dev "$WANDEV" parent ffff: protocol all prio "$IPRIO" u32 match u32 0 0 \
-        action ctinfo cpmark "$CTMASK" continue \
-        || { reset_quiet; die "ctinfo not available -- run: apk add kmod-sched-ctinfo"; }
-    tc filter add dev "$INDEV" parent "$IHANDLE" protocol all prio "$FPRIO" u32 \
-        match mark "$CTMARK" "$CTMASK" \
-        action skbedit priority "${IHANDLE}${ITIN}" \
-        || { reset_quiet; die "tc rejected the download-lane filter"; }
 }
-down_off() {
-    tc filter show dev "$WANDEV" parent ffff: prio "$IPRIO" 2>/dev/null | grep -q ctinfo \
-        && tc filter del dev "$WANDEV" parent ffff: prio "$IPRIO" 2>/dev/null
-    [ -n "$IHANDLE" ] && tc filter del dev "$INDEV" parent "$IHANDLE" prio "$FPRIO" 2>/dev/null
-    return 0
-}
-reset_quiet() { nft delete table inet "$TABLE" 2>/dev/null; down_off; }
 
-reset() { nft delete table inet "$TABLE" 2>/dev/null; down_off; shape 100; }
+converge() {
+    conv=1; chall=; wins=0; slot=0; save
+    apply "$champ" || die "couldn't apply the champion ($(human "$champ")) -- check gall.sh status"
+    log "CONVERGED on $(human "$champ")"
+    echo "== converged: $(human "$champ")"
+    echo "   every one-step variation lost to it. This is your config; gall.sh holds it."
+    echo "   Experiment again only if a new problem shows up: sh evolve.sh reopen"
+}
+
+slot_genome() {   # $1 = slot number -> genome in that slot
+    if [ "$1" -eq "$chslot" ]; then echo "$champ"; else echo "$chall"; fi
+}
+
+next() {
+    load
+    [ "$conv" = 1 ] && { converge; return; }
+    [ "$slot" -eq 2 ] && die "both matches are played -- verdict first|second|same"
+    while :; do
+        [ -n "$chall" ] || chall=$(pick)
+        [ -n "$chall" ] || { converge; return; }
+        [ "$slot" -eq 0 ] && chslot=$(( $(seed) % 2 + 1 ))
+        G=$(slot_genome $((slot + 1)))
+        if apply "$G"; then break; fi
+        if [ "$G" = "$champ" ]; then
+            die "couldn't apply the champion ($(human "$champ")) -- run gall.sh by hand to see why"
+        fi
+        log "skipped $(human "$chall"): couldn't be applied on this router"
+        echo "$chall" >> "$TABU"; chall=; wins=0; slot=0
+    done
+    slot=$((slot + 1)); save
+    if [ "$slot" -eq 1 ]; then
+        echo "== comparison match 1 of 2 is set (hidden). Play ONE full match, then: sh evolve.sh next"
+    else
+        echo "== comparison match 2 of 2 is set (hidden). Play ONE full match, then:"
+        echo "   sh evolve.sh verdict first|second|same"
+        echo "   (which match had FEWER moments where the game didn't follow your input?)"
+    fi
+}
+
+verdict() {
+    load
+    [ "$slot" -eq 2 ] || die "play both matches first (sh evolve.sh next)"
+    case "$1" in first|1) W=1 ;; second|2) W=2 ;; same|0) W=0 ;; *) die "verdict first|second|same" ;; esac
+    WAS1=$(slot_genome 1); WAS2=$(slot_genome 2)
+    echo "== match 1 was: $(human "$WAS1")"
+    echo "== match 2 was: $(human "$WAS2")"
+    if [ "$W" -ne 0 ] && [ "$W" -ne "$chslot" ]; then
+        wins=$((wins + 1))
+        if [ "$wins" -ge "$WINS" ]; then
+            log "PROMOTED $(human "$chall") over $(human "$champ") ($wins in a row)"
+            echo "== new champion: $(human "$chall") -- the next variations grow from it"
+            champ=$chall; chall=; wins=0
+        else
+            log "$(human "$chall") beat $(human "$champ") ($wins/$WINS)"
+            echo "== challenger won ($wins/$WINS). It needs $((WINS - wins)) more in a row; order reshuffles."
+        fi
+    else
+        log "kept $(human "$champ"); $(human "$chall") rejected (verdict: $1)"
+        echo "== champion holds. $(human "$chall") is out."
+        echo "$chall" >> "$TABU"; chall=; wins=0
+    fi
+    slot=0; save
+    apply "$champ" || echo "!! couldn't re-apply the champion -- check gall.sh status"
+    echo "   (between experiments you're on the champion: $(human "$champ"))"
+}
 
 case "$1" in
-    rung)
-        R="$2"; case "$R" in 0) L=0 ;; 1) L=10 ;; 1.5) L=15 ;; 2) L=20 ;;
-                *) die "rung must be 0, 1, 1.5 or 2 (rung 3 = matchguard-v1.sh)" ;; esac
-        P="${3:-85}"; isnum "$P" && [ "$P" -ge 50 ] && [ "$P" -le 100 ] || die "pct must be 50..100"
-        cfg; others_off; reset
-        [ "$L" -ge 10 ] && { need_ps5; rule; }
-        [ "$L" -ge 15 ] && down_on
-        [ "$L" -ge 20 ] && shape "$P"
-        printf 'rung=%s\nprio=%s\npct=%s\nps5=%s\n' "$R" "$([ "$L" -ge 10 ] && echo "$PRIO" || echo -)" \
-            "$([ "$L" -ge 20 ] && echo "$P" || echo 100)" "${PS5:--}" > "$STATEF"
-        case "$R" in
-            0) echo "== rung 0: plain CAKE, nothing added" ;;
-            1) echo "== rung 1: game first on upload ($PRIO), static. Nothing changes during play." ;;
-            1.5) echo "== rung 1.5: game first on upload AND download, static." ;;
-            2) echo "== rung 2: game first both ways + speed limit fixed at ${P}%, static." ;;
-        esac ;;
-    off)    cfg; reset; printf 'rung=0\nprio=-\npct=100\nps5=-\n' > "$STATEF"; echo "== rung 0 (everything removed)" ;;
-    status) cat "$STATEF" 2>/dev/null || echo "rung=unknown (not applied since boot)"
-            nft list table inet "$TABLE" 2>/dev/null | awk '/counter/{for(i=1;i<NF;i++)if($i=="packets")x+=$(i+1)}END{if(NR)print "game packets tagged: " x+0}' ;;
-    *)      sed -n '2,24p' "$0"; exit 1 ;;
+    next)    next ;;
+    verdict) verdict "$2" ;;
+    status)  load
+             if [ "$conv" = 1 ]; then echo "== CONVERGED: $(human "$champ")"
+             else echo "== champion: $(human "$champ")"
+                  [ -n "$chall" ] && echo "   testing a challenger ($wins/$WINS wins), match $slot of 2 set"
+                  echo "   variations ruled out: $(wc -l < "$TABU" 2>/dev/null | tr -d " ")"; fi
+             echo "-- history:"; tail -n 8 "$HIST" 2>/dev/null ;;
+    reopen)  load; conv=0; : > "$TABU"; chall=; wins=0; slot=0; save
+             log "reopened from $(human "$champ")"; echo "== reopened: champion $(human "$champ"), all variations eligible again" ;;
+    reset)   rm -f "$ST" "$TABU"; log "reset"; load; apply "$champ"; echo "== reset: champion $(human "$champ")" ;;
+    *)       sed -n '2,33p' "$0"; exit 1 ;;
 esac
