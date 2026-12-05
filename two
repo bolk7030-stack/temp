@@ -1,180 +1,281 @@
 #!/bin/sh
-# evolve.sh -- the config isn't designed, it's EVOLVED between matches, then frozen.
+# rtlane-m.sh -- the blueprint + the Meadows update: exclusive lane both ways, self-restoring, PS5 by MAC
 #
-# Meadows #4 read as evolution (not automation): variety (one-step variations of
-# your current best setup), experimentation (blind back-to-back match pairs), and
-# selection (your verdict). It converges to ONE static config -- which gall.sh
-# holds -- and then stops. Nothing ever changes DURING a match.
+# ONE file owns the whole path. It calls no other script and needs none.
+#   upload   CAKE on the WAN with your rates and rtt. The PS5's real-time
+#            traffic (UDP, minus DNS / time sync / QUIC) is marked EF and its
+#            connection labeled.
+#   download its own IFB + CAKE. One ingress chain copies the label onto each
+#            arriving packet and hands it to that CAKE: labeled -> Voice lane,
+#            everything else -> Best Effort (marks from the internet ignored).
+#   timing   set once, held until 'off'. Nothing changes during a match.
+#   SQM      switched off (and kept off) while this runs; 'off' restores it.
 #
-#   #4  evolution     champion + one-step challengers; winners become the new base
-#   #6  information   you compare two matches ("which had fewer moments where the
-#                     game didn't follow you?") instead of scoring one -- back-to-back
-#                     pairs share the same night, server and house load
-#   #7  reinforcing   success to the successful: each winner is the base the next
-#                     variations grow from
-#   #8  balancing     incumbent advantage: "same" keeps the champion, a challenger
-#                     must win WINS comparisons in a row -- noise can't drift you
-#   #9  delays        decisions only between matches, never mid-match
-#   #3  goal          the goal is to CONVERGE and stop, not to keep tweaking
-#   #12 the output    a plain config. Low rank as a number, high rank in how it's chosen.
+# MEADOWS UPDATE (what differs from rtlane.sh):
+#   1 #5 rules      the front lane is exclusive in BOTH directions: on upload,
+#                   other devices' own priority marks are ignored too (Best
+#                   Effort). Cost: self-marking video-call apps lose upload
+#                   priority when the upload is heavily loaded.
+#   2 #4 resilience a hotplug pointer re-applies after the WAN comes up and at
+#                   boot. It holds no logic -- it only calls this file.
+#   3 #10 structure the PS5 is remembered by its MAC: if DHCP moves it to a new
+#                   IP, the next apply follows it, and status warns if it moved.
 #
-# HOW TO USE (between matches only)
-#   sh evolve.sh next              sets up the next match of a comparison (hidden)
-#   ...play ONE full match...
-#   sh evolve.sh next              sets up the second match
-#   ...play ONE full match...
-#   sh evolve.sh verdict first|second|same
-#                                  which match had FEWER moments where the game
-#                                  didn't follow your input? Unsure -> same.
-#   sh evolve.sh status | reopen | reset
-#
-# CONFIG (env): PS5=<ip>  WINS=2 (wins in a row a challenger needs)
-#   START=1:dscp (first champion: your best-known setup)  GALL=/path/gall.sh
+# USE
+#   sh rtlane-m.sh on [DL_kbit UL_kbit RTT]   defaults 120000 80000 1 (RTT in ms, or e.g. 500us)
+#   sh rtlane-m.sh status
+#   sh rtlane-m.sh off                       removes everything, restores SQM + flow offloading
+# CONFIG (env): PS5=<ip>  WAN=<wan device>  EXCLUDE="53, 123, 443"
+#               PS5_MAC=<mac>  WANIF=wan  (logical interface the pointer watches)
 
-HERE=$(cd "$(dirname "$0")" && pwd)
-GALL="${GALL:-$HERE/gall.sh}"
-WINS="${WINS:-2}"; START="${START:-1:dscp}"
-D="${EVODIR:-/root/.evolve}"; ST="$D/state"; TABU="$D/tabu"; HIST="$D/history"
-[ -n "$PS5" ] && export PS5
+SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+D="${RTDIR:-/root/.rtlane-m}"; REC="$D/record"
+OD="${OTHERDIR:-/root/.rtlane}"
+TABLE=rtlanem; IFB=ifb-rtm; OTABLE=rtlane; OIFB=ifb-rt
+EH=7a11:; IH=7a10:                       # our CAKE handles: upload, download
+LABEL=0x4700; LMASK=0xff00               # one byte of the connection mark
+EXCLUDE="${EXCLUDE:-53, 123, 443}"
+LEASES="${LEASES:-/tmp/dhcp.leases}"
+SQM_INIT="${SQM_INIT:-/etc/init.d/sqm}"; FW_INIT="${FW_INIT:-/etc/init.d/firewall}"
+SYSMOD="${SYSMOD:-/sys/module}"; MODDIR="${MODDIR:-/lib/modules/$(uname -r)}"
+HOOK="${HOOKDIR:-/etc/hotplug.d/iface}/99-rtlane-m"; WANIF="${WANIF:-wan}"
 
 die()   { echo "!! $*" >&2; exit 1; }
 isnum() { case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac; }
-log()   { echo "$(date '+%m-%d %H:%M') $*" >> "$HIST"; }
-[ -f "$GALL" ] || die "gall.sh not found next to evolve.sh (or set GALL=/path/gall.sh)"
-isnum "$WINS" && [ "$WINS" -ge 1 ] && [ "$WINS" -le 5 ] || die "WINS must be 1..5"
-mkdir -p "$D" || die "cannot create $D"
+getr()  { sed -n "s/^$1=//p" "$REC" 2>/dev/null | head -n 1; }
+setr()  { mkdir -p "$D" && { grep -v "^$1=" "$REC" 2>/dev/null; echo "$1=$2"; } > "$REC.tmp" && mv "$REC.tmp" "$REC"; }
+valid_ip() { echo "$1" | awk -F. 'NF!=4{exit 1} {for(i=1;i<=4;i++) if($i!~/^[0-9]+$/ || $i>255) exit 1}'; }
 
-# ---- genomes: 0 | 1:<prio> | 1.5:<prio> | 2:<prio>:<cap> ------------------------
-parse() { R=${1%%:*}; P=; C=
-          case "$1" in *:*) rest=${1#*:}; P=${rest%%:*}; case "$rest" in *:*) C=${rest#*:} ;; esac ;; esac; }
-valid() { parse "$1"
-          case "$R" in 0) [ "$1" = 0 ] ;; 1|1.5) case "$P" in dscp|internal) [ -z "$C" ] ;; *) false ;; esac ;;
-                   2) case "$P" in dscp|internal) isnum "$C" && [ "$C" -ge 75 ] && [ "$C" -le 90 ] ;; *) false ;; esac ;;
-                   *) false ;; esac; }
-human() { parse "$1"
-          case "$R" in 0) echo "rung 0 (plain CAKE)" ;; 2) echo "rung 2, $P, cap ${C}%" ;; *) echo "rung $R, $P" ;; esac; }
-flip()  { [ "$1" = dscp ] && echo internal || echo dscp; }
-
-# one-step neighbours: one rung up/down, flip the priority method, cap +/-5
-neighbours() {
-    parse "$1"; PP=${P:-dscp}
-    case "$R" in
-        0)   echo "1:dscp" ;;
-        1)   echo "0"; echo "1.5:$PP"; echo "1:$(flip "$PP")" ;;
-        1.5) echo "1:$PP"; echo "2:$PP:85"; echo "1.5:$(flip "$PP")" ;;
-        2)   echo "1.5:$PP"; echo "2:$(flip "$PP"):$C"
-             [ $((C - 5)) -ge 75 ] && echo "2:$PP:$((C - 5))"
-             [ $((C + 5)) -le 90 ] && echo "2:$PP:$((C + 5))" ;;
+rtt_arg() {      # 1 -> 1ms, 2ms -> 2ms, 500us -> 500us
+    case "$1" in
+        *us) isnum "${1%us}" && [ "${1%us}" -gt 0 ] && echo "$1" ;;
+        *ms) isnum "${1%ms}" && [ "${1%ms}" -gt 0 ] && echo "$1" ;;
+        *)   isnum "$1" && [ "$1" -gt 0 ] && echo "${1}ms" ;;
     esac
 }
 
-apply() {   # quiet; returns gall's status
-    parse "$1"
-    case "$R" in
-        0) sh "$GALL" off >/dev/null 2>&1 ;;
-        2) PRIO="$P" sh "$GALL" rung 2 "$C" >/dev/null 2>&1 ;;
-        *) PRIO="$P" sh "$GALL" rung "$R" >/dev/null 2>&1 ;;
-    esac
+find_wan() {
+    [ -n "$WAN" ] || WAN=$(getr wan)
+    [ -n "$WAN" ] && ip link show "$WAN" >/dev/null 2>&1 || WAN=$(ip -4 route show default 2>/dev/null \
+        | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}')
+    [ -n "$WAN" ] || die "couldn't find the WAN device -- run with WAN=<device>"
+    case "$WAN" in wg*|tun*|tap*|ifb*) die "the default route goes through $WAN (a tunnel/virtual device) -- run with WAN=<your physical WAN device>" ;; esac
+    ip link show "$WAN" >/dev/null 2>&1 || die "WAN device $WAN doesn't exist"
 }
 
-seed() { echo "1$(cut -c25-36 /proc/sys/kernel/random/uuid | tr -dc 0-9 | cut -c1-8)"; }   # no cksum on OpenWrt: kernel UUID digits
-shuffle() { awk -v s="$(seed)" 'BEGIN{srand(s)}{print int(rand()*1000000) "\t" $0}' | sort -n | cut -f2; }
-
-load() {
-    if [ -f "$ST" ]; then . "$ST"; else
-        valid "$START" || die "START '$START' isn't a valid setup"
-        champ=$START; chall=; wins=0; chslot=0; slot=0; conv=0
-        : > "$TABU"; log "start: champion = $(human "$champ")"; save
+mac_of() {       # IP -> MAC: DHCP lease first, then the neighbour table
+    m=$(awk -v ip="$1" '$3==ip {print tolower($2); exit}' "$LEASES" 2>/dev/null)
+    [ -n "$m" ] || m=$(ip neigh show "$1" 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="lladdr"){print tolower($(i+1)); exit}}')
+    echo "$m"
+}
+ip_of() {        # MAC -> current IP
+    i=$(awk -v m="$1" 'tolower($2)==m {print $3; exit}' "$LEASES" 2>/dev/null)
+    [ -n "$i" ] || i=$(ip -4 neigh show 2>/dev/null | awk -v m="$1" '{for(k=1;k<NF;k++) if($k=="lladdr" && tolower($(k+1))==m){print $1; exit}}')
+    echo "$i"
+}
+find_ps5() {
+    MAC=$(echo "${PS5_MAC:-$(getr mac)}" | tr 'A-F' 'a-f'); MOVED=
+    if [ -z "$PS5" ] && [ -n "$MAC" ]; then PS5=$(ip_of "$MAC"); fi
+    if [ -z "$PS5" ] && [ -f "$LEASES" ]; then
+        PS5=$(awk 'tolower($4) ~ /ps5|playstation/ {print $3; exit}' "$LEASES")
     fi
-}
-save() { printf 'champ=%s\nchall=%s\nwins=%s\nchslot=%s\nslot=%s\nconv=%s\n' \
-             "$champ" "$chall" "$wins" "$chslot" "$slot" "$conv" > "$ST"; }
-
-pick() {    # first untried neighbour, random order; empty = nothing left to try
-    for t in $(neighbours "$champ" | shuffle); do
-        [ "$t" = "$champ" ] && continue
-        grep -qx "$t" "$TABU" 2>/dev/null && continue
-        echo "$t"; return
-    done
+    [ -n "$PS5" ] || PS5=$(getr ps5)
+    [ -n "$PS5" ] || die "PS5 IP not found -- run with PS5=192.168.x.x"
+    valid_ip "$PS5" || die "PS5 '$PS5' isn't an IPv4 address"
+    [ -n "$PS5_MAC" ] || { M2=$(mac_of "$PS5"); [ -n "$M2" ] && MAC=$M2; }
+    OLD=$(getr ps5)
+    [ -n "$OLD" ] && [ "$OLD" != "$PS5" ] && MOVED="PS5 moved from $OLD to $PS5 -- the rule follows it"
+    return 0
 }
 
-converge() {
-    conv=1; chall=; wins=0; slot=0; save
-    apply "$champ" || die "couldn't apply the champion ($(human "$champ")) -- check gall.sh status"
-    log "CONVERGED on $(human "$champ")"
-    echo "== converged: $(human "$champ")"
-    echo "   every one-step variation lost to it. This is your config; gall.sh holds it."
-    echo "   Experiment again only if a new problem shows up: sh evolve.sh reopen"
+have_mod() { [ -d "$SYSMOD/$1" ] || [ -n "$(find "$MODDIR" -name "$1.ko" 2>/dev/null | head -n 1)" ]; }
+
+others() {       # one owner per path: refuse instead of stacking
+    nft list table inet "$OTABLE" >/dev/null 2>&1 || ip link show "$OIFB" >/dev/null 2>&1 \
+        || [ "$(sed -n 's/^state=//p' "$OD/record" 2>/dev/null)" = on ] \
+        && die "rtlane.sh is on -- run: sh rtlane.sh off"
+    nft list table inet gall >/dev/null 2>&1 && die "gall.sh is on -- run: sh gall.sh off"
+    [ -f /tmp/matchguard/pid ] && kill -0 "$(cat /tmp/matchguard/pid)" 2>/dev/null \
+        && die "matchguard is running -- run: sh matchguard.sh stop"
+    ip link show ifb-lab >/dev/null 2>&1 && die "timing-lab is on -- run: sh timing-lab.sh off"
+    nft list table ip duplab >/dev/null 2>&1 && die "dup-lab is on -- run: sh dup-lab.sh off"
+    return 0
 }
 
-slot_genome() {   # $1 = slot number -> genome in that slot
-    if [ "$1" -eq "$chslot" ]; then echo "$champ"; else echo "$chall"; fi
-}
-
-next() {
-    load
-    [ "$conv" = 1 ] && { converge; return; }
-    [ "$slot" -eq 2 ] && die "both matches are played -- verdict first|second|same"
-    while :; do
-        [ -n "$chall" ] || chall=$(pick)
-        [ -n "$chall" ] || { converge; return; }
-        [ "$slot" -eq 0 ] && chslot=$(( $(seed) % 2 + 1 ))
-        G=$(slot_genome $((slot + 1)))
-        if apply "$G"; then break; fi
-        if [ "$G" = "$champ" ]; then
-            die "couldn't apply the champion ($(human "$champ")) -- run gall.sh by hand to see why"
+# ---- take the path over from SQM / flow offloading (recorded, so 'off' can undo) ----
+own() {
+    if [ -x "$SQM_INIT" ]; then
+        Q=$(uci -q show sqm 2>/dev/null | sed -n "s/^sqm\.\([^.]*\)\.enabled='1'$/\1/p" | tr '\n' ' ')
+        if [ -n "$Q" ]; then
+            setr sqm_queues "$Q"
+            "$SQM_INIT" stop >/dev/null 2>&1
+            for s in $Q; do uci -q set "sqm.$s.enabled=0"; done
+            uci commit sqm
         fi
-        log "skipped $(human "$chall"): couldn't be applied on this router"
-        echo "$chall" >> "$TABU"; chall=; wins=0; slot=0
-    done
-    slot=$((slot + 1)); save
-    if [ "$slot" -eq 1 ]; then
-        echo "== comparison match 1 of 2 is set (hidden). Play ONE full match, then: sh evolve.sh next"
-    else
-        echo "== comparison match 2 of 2 is set (hidden). Play ONE full match, then:"
-        echo "   sh evolve.sh verdict first|second|same"
-        echo "   (which match had FEWER moments where the game didn't follow your input?)"
+    fi
+    O=$(uci -q get firewall.@defaults[0].flow_offloading); OH=$(uci -q get firewall.@defaults[0].flow_offloading_hw)
+    if [ "$O" = 1 ] || [ "$OH" = 1 ]; then
+        setr offload "${O:-0}"; setr offload_hw "${OH:-0}"
+        uci -q set firewall.@defaults[0].flow_offloading=0
+        uci -q set firewall.@defaults[0].flow_offloading_hw=0
+        uci commit firewall; "$FW_INIT" reload >/dev/null 2>&1
+    fi
+}
+give_back() {
+    Q=$(getr sqm_queues)
+    if [ -n "$Q" ]; then
+        for s in $Q; do uci -q set "sqm.$s.enabled=1"; done
+        uci commit sqm
+        "$SQM_INIT" start >/dev/null 2>&1 || echo "!! SQM didn't start -- run: $SQM_INIT start"
+        setr sqm_queues ""
+    fi
+    O=$(getr offload); OH=$(getr offload_hw)
+    if [ -n "$O$OH" ]; then
+        uci -q set firewall.@defaults[0].flow_offloading="${O:-0}"
+        uci -q set firewall.@defaults[0].flow_offloading_hw="${OH:-0}"
+        uci commit firewall; "$FW_INIT" reload >/dev/null 2>&1
+        setr offload ""; setr offload_hw ""
     fi
 }
 
-verdict() {
-    load
-    [ "$slot" -eq 2 ] || die "play both matches first (sh evolve.sh next)"
-    case "$1" in first|1) W=1 ;; second|2) W=2 ;; same|0) W=0 ;; *) die "verdict first|second|same" ;; esac
-    WAS1=$(slot_genome 1); WAS2=$(slot_genome 2)
-    echo "== match 1 was: $(human "$WAS1")"
-    echo "== match 2 was: $(human "$WAS2")"
-    if [ "$W" -ne 0 ] && [ "$W" -ne "$chslot" ]; then
-        wins=$((wins + 1))
-        if [ "$wins" -ge "$WINS" ]; then
-            log "PROMOTED $(human "$chall") over $(human "$champ") ($wins in a row)"
-            echo "== new champion: $(human "$chall") -- the next variations grow from it"
-            champ=$chall; chall=; wins=0
-        else
-            log "$(human "$chall") beat $(human "$champ") ($wins/$WINS)"
-            echo "== challenger won ($wins/$WINS). It needs $((WINS - wins)) more in a row; order reshuffles."
-        fi
-    else
-        log "kept $(human "$champ"); $(human "$chall") rejected (verdict: $1)"
-        echo "== champion holds. $(human "$chall") is out."
-        echo "$chall" >> "$TABU"; chall=; wins=0
+# ---- remove only what is ours (safe to run any time) ---------------------------------
+teardown() {
+    W=${WAN:-$(getr wan)}
+    if [ -n "$W" ]; then
+        tc filter show dev "$W" parent ffff: 2>/dev/null | grep -q ctinfo && tc qdisc del dev "$W" ingress 2>/dev/null
+        tc qdisc show dev "$W" 2>/dev/null | grep -q "cake $EH" && tc qdisc del dev "$W" root 2>/dev/null
     fi
-    slot=0; save
-    apply "$champ" || echo "!! couldn't re-apply the champion -- check gall.sh status"
-    echo "   (between experiments you're on the champion: $(human "$champ"))"
+    ip link show "$IFB" >/dev/null 2>&1 && ip link del "$IFB" 2>/dev/null
+    nft delete table inet "$TABLE" 2>/dev/null
+    return 0
+}
+
+fail() {
+    echo "!! $1 failed -- undoing everything" >&2
+    teardown; give_back
+    rm -f "$HOOK"
+    setr state off; exit 1
+}
+
+apply() {
+    # upload: our CAKE, then the rule that marks + labels the PS5's real-time traffic
+    tc qdisc replace dev "$WAN" root handle "$EH" cake bandwidth "${UL}kbit" rtt "$RTT" \
+        diffserv3 nat dual-srchost overhead 44 || fail "upload CAKE"
+    tc filter add dev "$WAN" parent "$EH" protocol all prio 1 handle "$LABEL/$LMASK" fw \
+        action skbedit priority "${EH}3" || fail "upload lane filter"
+    tc filter add dev "$WAN" parent "$EH" protocol all prio 2 u32 match u32 0 0 \
+        action skbedit priority "${EH}2" || fail "upload catch-all filter"
+    nft -f - <<EOF || fail "PS5 rule"
+table inet $TABLE {
+  chain post {
+    type filter hook postrouting priority 0; policy accept;
+    oifname "$WAN" ip saddr $PS5 meta l4proto udp udp dport != { $EXCLUDE } counter ip dscp set ef ct mark set ct mark and 0xffff00ff or $LABEL meta mark set meta mark and 0xffff00ff or $LABEL
+  }
+}
+EOF
+    # download: build the shaper + lanes first, THEN start sending traffic to it
+    ip link add "$IFB" type ifb 2>/dev/null; ip link set "$IFB" up || fail "IFB device"
+    tc qdisc replace dev "$IFB" root handle "$IH" cake bandwidth "${DL}kbit" rtt "$RTT" \
+        diffserv3 nat dual-dsthost ingress wash overhead 44 || fail "download CAKE"
+    tc filter add dev "$IFB" parent "$IH" protocol all prio 1 handle "$LABEL/$LMASK" fw \
+        action skbedit priority "${IH}3" || fail "download lane filter"
+    tc filter add dev "$IFB" parent "$IH" protocol all prio 2 u32 match u32 0 0 \
+        action skbedit priority "${IH}2" || fail "download catch-all filter"
+    tc qdisc add dev "$WAN" handle ffff: ingress || fail "WAN ingress hook"
+    tc filter add dev "$WAN" parent ffff: protocol all prio 1 u32 match u32 0 0 \
+        action ctinfo cpmark "$LMASK" pipe action mirred egress redirect dev "$IFB" \
+        || fail "label copy + redirect (is kmod-sched-ctinfo installed?)"
+}
+
+verify() {
+    tc qdisc show dev "$WAN" 2>/dev/null | grep -q "cake $EH" || return 1
+    tc qdisc show dev "$IFB" 2>/dev/null | grep "cake $IH" | grep -q diffserv3 || return 1
+    tc filter show dev "$WAN" parent ffff: 2>/dev/null | grep -q ctinfo || return 1
+    tc filter show dev "$IFB" parent "$IH" 2>/dev/null | grep -q fw || return 1
+    tc filter show dev "$WAN" parent "$EH" 2>/dev/null | grep -q fw || return 1
+    nft list table inet "$TABLE" >/dev/null 2>&1 || return 1
+}
+
+on() {
+    DL=${1:-$(getr dl)}; DL=${DL:-120000}
+    UL=${2:-$(getr ul)}; UL=${UL:-80000}
+    RR=${3:-$(getr rtt)}; RR=${RR:-1}
+    isnum "$DL" && [ "$DL" -ge 1000 ] || die "download must be kbit, e.g. 120000"
+    isnum "$UL" && [ "$UL" -ge 1000 ] || die "upload must be kbit, e.g. 80000"
+    RTT=$(rtt_arg "$RR") || true; [ -n "$RTT" ] || die "rtt must be like 1, 2ms or 500us"
+    case "$EXCLUDE" in *[!0-9,\ ]*|'') die "EXCLUDE must be ports like \"53, 123, 443\"" ;; esac
+    find_wan; find_ps5; others
+    have_mod act_ctinfo || die "act_ctinfo not found -- run: apk add kmod-sched-ctinfo   (nothing was changed)"
+    teardown                                            # clean re-apply of our own pieces
+    own
+    tc qdisc show dev "$WAN" ingress 2>/dev/null | grep -q ingress \
+        && fail "something else owns the WAN ingress hook (not SQM, not us) -- check: tc qdisc show dev $WAN"
+    apply
+    verify || fail "verification"
+    setr state on; setr dl "$DL"; setr ul "$UL"; setr rtt "$RR"; setr wan "$WAN"; setr ps5 "$PS5"
+    [ -n "$MAC" ] && setr mac "$MAC"
+    mkdir -p "$(dirname "$HOOK")" && cat > "$HOOK" <<EOF
+#!/bin/sh
+# rtlane-m: re-apply after the WAN comes up (and at boot). No logic here -- it only calls the script.
+[ "\$ACTION" = ifup ] && [ "\$INTERFACE" = "$WANIF" ] && sh "$SELF" reapply >/dev/null 2>&1 &
+EOF
+    [ -n "$MOVED" ] && echo "== $MOVED"
+    [ "$QUIET" = 1 ] && return 0
+    echo "== rtlane-m on: PS5 $PS5 via $WAN, ${DL}/${UL} kbit, rtt $RTT -- verified"
+    echo "   front lane = the PS5's real-time traffic, both directions; nothing changes during play"
+    echo "   upload lane is exclusive; re-applies itself after WAN restarts / boot"
+    [ -n "$(getr sqm_queues)" ] && echo "   SQM is off while this runs ('off' brings it back)"
+}
+
+status() {
+    if [ "$(getr state)" != on ]; then echo "== rtlane-m: off"; return 0; fi
+    WAN=$(getr wan); PS5=$(getr ps5)
+    echo "== rtlane-m: on -- PS5 $PS5, WAN $WAN, $(getr dl)/$(getr ul) kbit, rtt $(rtt_arg "$(getr rtt)")"
+    if ! verify; then
+        echo "!! recorded as on, but the router doesn't show it (reboot or WAN restart?)"
+        echo "   run: sh rtlane-m.sh on    (or: sh rtlane-m.sh off  to hand the router back to SQM)"
+        return 0
+    fi
+    echo "   live: $(tc qdisc show dev "$WAN" | grep -o 'rtt [^ ]*' | head -n 1) upload, $(tc qdisc show dev "$IFB" | grep -o 'rtt [^ ]*' | head -n 1) download"
+    N=$(nft list table inet "$TABLE" 2>/dev/null | awk '/counter/{for(i=1;i<NF;i++) if($i=="packets") print $(i+1)}' | head -n 1)
+    echo "   PS5 real-time packets marked so far: ${N:-0}"
+    VU=$(tc -s qdisc show dev "$WAN" 2>/dev/null | awk '$1=="pkts"{print $NF; exit}')
+    VD=$(tc -s qdisc show dev "$IFB" 2>/dev/null | awk '$1=="pkts"{print $NF; exit}')
+    echo "   Voice-lane packets: upload ${VU:-?}, download ${VD:-?}"
+    M=$(getr mac)
+    if [ -n "$M" ]; then
+        CUR=$(ip_of "$M")
+        if [ -n "$CUR" ] && [ "$CUR" != "$PS5" ]; then
+            echo "!! the PS5 is now at $CUR, but the rule covers $PS5 -- run: sh rtlane-m.sh on"
+        else echo "   PS5 identity: $M (address unchanged)"; fi
+    fi
+    [ -f "$HOOK" ] && echo "   self-restore pointer: present" || echo "!! self-restore pointer missing -- 'on' recreates it"
+    [ -n "$(getr sqm_queues)" ] && echo "   SQM: off while this runs"
+    return 0
+}
+
+off() {
+    WAN=$(getr wan)
+    [ -n "$WAN" ] || WAN=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}')
+    LIVE=0
+    nft list table inet "$TABLE" >/dev/null 2>&1 && LIVE=1
+    ip link show "$IFB" >/dev/null 2>&1 && LIVE=1
+    if [ ! -f "$REC" ] && [ "$LIVE" = 0 ]; then echo "== rtlane-m: nothing to undo"; return 0; fi
+    NOREC=0; [ -f "$REC" ] || NOREC=1
+    teardown; give_back
+    rm -f "$HOOK"
+    setr state off
+    echo "== rtlane-m off: our CAKE, filters and rule removed; SQM and flow offloading restored as they were"
+    if [ "$NOREC" = 1 ]; then
+        echo "!! the record was missing, so there was nothing saved to restore. If you use SQM,"
+        echo "   re-enable your queue in /etc/config/sqm (enabled '1'), then: /etc/init.d/sqm restart"
+    fi
 }
 
 case "$1" in
-    next)    next ;;
-    verdict) verdict "$2" ;;
-    status)  load
-             if [ "$conv" = 1 ]; then echo "== CONVERGED: $(human "$champ")"
-             else echo "== champion: $(human "$champ")"
-                  [ -n "$chall" ] && echo "   testing a challenger ($wins/$WINS wins), match $slot of 2 set"
-                  echo "   variations ruled out: $(wc -l < "$TABU" 2>/dev/null | tr -d " ")"; fi
-             echo "-- history:"; tail -n 8 "$HIST" 2>/dev/null ;;
-    reopen)  load; conv=0; : > "$TABU"; chall=; wins=0; slot=0; save
-             log "reopened from $(human "$champ")"; echo "== reopened: champion $(human "$champ"), all variations eligible again" ;;
-    reset)   rm -f "$ST" "$TABU"; log "reset"; load; apply "$champ"; echo "== reset: champion $(human "$champ")" ;;
-    *)       sed -n '2,33p' "$0"; exit 1 ;;
+    on)      shift; on "$@" ;;
+    off)     off ;;
+    status)  status ;;
+    reapply) [ "$(getr state)" = on ] || exit 0; sleep 2; QUIET=1 on ;;
+    *)       sed -n '2,34p' "$0" | grep -v '^#[MB]-' ; exit 1 ;;
 esac
