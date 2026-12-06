@@ -1,64 +1,375 @@
 #!/bin/sh
-# setup-cake.sh -- one-shot CAKE/SQM setup for OpenWrt (Protectli)
-# Usage: sh setup-cake.sh <download_kbit> <upload_kbit> [wan_iface]
-#   e.g. for 500/50 Mbps measured -> 90%:  sh setup-cake.sh 450000 45000
-# Run a speedtest FIRST and pass ~90% of measured speeds. That number is the whole trick.
+# triz.sh -- TRIZ on the router: take out the waits a game packet still pays.
+#
+# TRIZ starts from the Ideal Final Result: every PS5 game packet crosses the
+# router in the same near-zero time whatever the house is doing -- and nothing
+# is added to make that happen. Three things inside the router still make a game
+# packet wait. Each is a contradiction; each move resolves one by separation,
+# and every move REMOVES something rather than adding a mechanism.
+#
+#   bypass   CAKE must hold traffic (to keep the line's queue empty) AND must not
+#            hold the game. Separate the part from the whole: the house goes
+#            through CAKE; the game's packets skip CAKE's clock in a strict front
+#            lane, both ways. Capped (CAP) so a flood can't abuse it: overflow
+#            falls back into CAKE's Voice lane.   TRIZ 2 taking out, 3 local quality
+#   awake    The CPU must sleep between packets (power) AND be awake the instant a
+#            game packet lands. Separate in time: no deep sleep, no clock ramping,
+#            no PCIe link naps while this is on.   TRIZ 10 preliminary action,
+#            12 equipotentiality. Runs a few watts warmer; 'off' restores.
+#   nobatch  The network cards must batch interrupts (efficiency) AND must not hold
+#            a game packet waiting for the batch. Take the batching timer out.
+#            TRIZ 2 taking out, 21 skipping
+#
+# It builds its own path: CAKE both ways at your rates and rtt, and the PS5's
+# real-time traffic (UDP minus DNS / time / QUIC, picked by IP) in the Voice lane.
+# Static: nothing changes during play. One file; needs no other script.
+#
+# USE
+#   sh triz.sh on [moves] [DL_kbit UL_kbit RTT]   moves: bypass awake nobatch (default: all)
+#        sh triz.sh on
+#        sh triz.sh on bypass awake 120000 80000 1
+#   sh triz.sh status
+#   sh triz.sh off     removes it all; CPU, cards, SQM and flow offloading back as they were
+#   If something else is already shaping the WAN, 'on' says so and changes nothing.
+#   After a reboot: run 'on' again (or 'off' to hand the router back to SQM).
+# CONFIG (env): PS5=<ip>  WAN=<dev>  EXCLUDE="53, 123, 443"  CAP=4mbit (front-lane cap)
+#   AWAKE_US=20 (CPU sleep states slower than this to wake get turned off)
 
-set -e
+D="${TZDIR:-/root/.triz}"; REC="$D/record"
+CPUREST="$D/awake.restore"; NICREST="$D/nobatch.restore"
+TABLE=triz; IFB=ifb-tz
+UP=7c0:; UF=7c1:; UC=7c2:                # upload: front-lane root, front lane, CAKE
+DP=7d0:; DF=7d1:; DC=7d2:                # download: the same, on our IFB
+LABEL=0x4700; LMASK=0xff00               # one byte of the connection mark
+PRIOMAP="1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1" # everything not filtered -> band 2 = CAKE
+ALLMOVES="bypass awake nobatch"
+EXCLUDE="${EXCLUDE:-53, 123, 443}"; CAP="${CAP:-4mbit}"; AWAKE_US="${AWAKE_US:-20}"
+LEASES="${LEASES:-/tmp/dhcp.leases}"
+SQM_INIT="${SQM_INIT:-/etc/init.d/sqm}"; FW_INIT="${FW_INIT:-/etc/init.d/firewall}"
+SYSMOD="${SYSMOD:-/sys/module}"; MODDIR="${MODDIR:-/lib/modules/$(uname -r)}"
+SYSCPU="${SYSCPU:-/sys/devices/system/cpu}"; NETSYS="${NETSYS:-/sys/class/net}"
+ASPM="${ASPM:-/sys/module/pcie_aspm/parameters/policy}"
 
-DL="$1"; UL="$2"; WAN="${3:-wan}"
+die()   { echo "!! $*" >&2; exit 1; }
+isnum() { case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac; }
+getr()  { sed -n "s/^$1=//p" "$REC" 2>/dev/null | head -n 1; }
+setr()  { mkdir -p "$D" && { grep -v "^$1=" "$REC" 2>/dev/null; echo "$1=$2"; } > "$REC.tmp" && mv "$REC.tmp" "$REC"; }
+valid_ip() { echo "$1" | awk -F. 'NF!=4{exit 1} {for(i=1;i<=4;i++) if($i!~/^[0-9]+$/ || $i>255) exit 1}'; }
+have_mod() { [ -d "$SYSMOD/$1" ] || [ -n "$(find "$MODDIR" -name "$1.ko" 2>/dev/null | head -n 1)" ]; }
+has()   { case " $MOVES " in *" $1 "*) return 0 ;; esac; return 1; }
+norm()  { R=""; for m in $ALLMOVES; do case " $1 " in *" $m "*) R="$R $m" ;; esac; done; echo "${R# }"; }
+label() { echo "$MOVES" | sed 's/ / + /g'; }
 
-if [ -z "$DL" ] || [ -z "$UL" ]; then
-    echo "Usage: sh setup-cake.sh <download_kbit> <upload_kbit> [wan_iface]"
-    echo "Example (500/50 Mbps measured): sh setup-cake.sh 450000 45000"
-    exit 1
-fi
+rtt_arg() {      # 1 -> 1ms, 2ms -> 2ms, 500us -> 500us
+    case "$1" in
+        *us) isnum "${1%us}" && [ "${1%us}" -gt 0 ] && echo "$1" ;;
+        *ms) isnum "${1%ms}" && [ "${1%ms}" -gt 0 ] && echo "$1" ;;
+        *)   isnum "$1" && [ "$1" -gt 0 ] && echo "${1}ms" ;;
+    esac
+}
 
-# resolve the physical device behind the logical interface
-WANDEV=$(uci -q get "network.${WAN}.device" || echo "$WAN")
-echo "== WAN logical: $WAN  device: $WANDEV"
-echo "== Shaping: ${DL} kbit down / ${UL} kbit up"
+find_wan() {
+    [ -n "$WAN" ] || WAN=$(getr wan)
+    [ -n "$WAN" ] && ip link show "$WAN" >/dev/null 2>&1 || WAN=$(ip -4 route show default 2>/dev/null \
+        | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}')
+    [ -n "$WAN" ] || die "couldn't find the WAN device -- run with WAN=<device>"
+    case "$WAN" in wg*|tun*|tap*|ifb*) die "the default route goes through $WAN (a tunnel/virtual device) -- run with WAN=<your physical WAN device>" ;; esac
+    ip link show "$WAN" >/dev/null 2>&1 || die "WAN device $WAN doesn't exist"
+}
+find_ps5() {
+    if [ -z "$PS5" ] && [ -f "$LEASES" ]; then
+        PS5=$(awk 'tolower($4) ~ /ps5|playstation/ {print $3; exit}' "$LEASES")
+    fi
+    [ -n "$PS5" ] || PS5=$(getr ps5)
+    [ -n "$PS5" ] || die "PS5 IP not found -- run with PS5=192.168.x.x"
+    valid_ip "$PS5" || die "PS5 '$PS5' isn't an IPv4 address"
+}
 
-echo "== [1/5] Disabling flow offloading (bypasses CAKE if on)..."
-uci -q set firewall.@defaults[0].flow_offloading='0' || true
-uci -q set firewall.@defaults[0].flow_offloading_hw='0' || true
-uci commit firewall
-/etc/init.d/firewall reload >/dev/null 2>&1 || fw4 reload >/dev/null 2>&1 || true
+# ---- take the path over from SQM / flow offloading (recorded, so 'off' can undo) ----
+own() {
+    if [ -x "$SQM_INIT" ]; then
+        Q=$(uci -q show sqm 2>/dev/null | sed -n "s/^sqm\.\([^.]*\)\.enabled='1'$/\1/p" | tr '\n' ' ')
+        if [ -n "$Q" ]; then
+            setr sqm_queues "$Q"; "$SQM_INIT" stop >/dev/null 2>&1
+            for s in $Q; do uci -q set "sqm.$s.enabled=0"; done; uci commit sqm
+        fi
+    fi
+    O=$(uci -q get firewall.@defaults[0].flow_offloading); OH=$(uci -q get firewall.@defaults[0].flow_offloading_hw)
+    if [ "$O" = 1 ] || [ "$OH" = 1 ]; then
+        setr offload "${O:-0}"; setr offload_hw "${OH:-0}"
+        uci -q set firewall.@defaults[0].flow_offloading=0; uci -q set firewall.@defaults[0].flow_offloading_hw=0
+        uci commit firewall; "$FW_INIT" reload >/dev/null 2>&1
+    fi
+}
+give_back() {
+    Q=$(getr sqm_queues)
+    if [ -n "$Q" ]; then
+        for s in $Q; do uci -q set "sqm.$s.enabled=1"; done; uci commit sqm
+        "$SQM_INIT" start >/dev/null 2>&1 || echo "!! SQM didn't start -- run: $SQM_INIT start"
+        setr sqm_queues ""
+    fi
+    O=$(getr offload); OH=$(getr offload_hw)
+    if [ -n "$O$OH" ]; then
+        uci -q set firewall.@defaults[0].flow_offloading="${O:-0}"; uci -q set firewall.@defaults[0].flow_offloading_hw="${OH:-0}"
+        uci commit firewall; "$FW_INIT" reload >/dev/null 2>&1
+        setr offload ""; setr offload_hw ""
+    fi
+}
+foreign() {      # a WAN root qdisc that is neither a kernel default (handle 0:) nor ours
+    tc qdisc show dev "$WAN" 2>/dev/null | awk -v a="$UP" -v b="$UC" \
+        '/ root/ && $3 != "0:" && $3 != a && $3 != b { print $2 " " $3; exit }'
+}
 
-echo "== [2/5] Checking for old shaper remnants (egress-smooth etc.)..."
-if grep -q "egress-smooth\|tc qdisc" /etc/rc.local 2>/dev/null; then
-    echo "   !! Found shaper lines in /etc/rc.local -- commenting them out:"
-    grep -n "egress-smooth\|tc qdisc" /etc/rc.local
-    sed -i 's/^\(.*\(egress-smooth\|tc qdisc\).*\)$/# DISABLED-BY-CAKE-SETUP: \1/' /etc/rc.local
-fi
-# clear any live qdisc our old scripts left on the device
-tc qdisc del dev "$WANDEV" root 2>/dev/null || true
+# ---- move: awake (every change is recorded as "file old-value" and written back) ----
+awake_on() {
+    : > "$CPUREST.new"
+    for s in "$SYSCPU"/cpu[0-9]*/cpuidle/state[0-9]*; do
+        [ -f "$s/latency" ] && [ -f "$s/disable" ] || continue
+        L=$(cat "$s/latency" 2>/dev/null); V=$(cat "$s/disable" 2>/dev/null)
+        isnum "$L" && [ "$L" -gt "$AWAKE_US" ] && [ "$V" = 0 ] || continue
+        echo 1 > "$s/disable" 2>/dev/null && echo "$s/disable 0" >> "$CPUREST.new"
+    done
+    for g in "$SYSCPU"/cpu[0-9]*/cpufreq/scaling_governor; do
+        [ -f "$g" ] || continue
+        grep -qw performance "${g%/*}/scaling_available_governors" 2>/dev/null || continue
+        V=$(cat "$g" 2>/dev/null); [ "$V" = performance ] && continue
+        echo performance > "$g" 2>/dev/null && echo "$g $V" >> "$CPUREST.new"
+    done
+    if [ -f "$ASPM" ]; then
+        V=$(sed -n 's/.*\[\([a-z]*\)\].*/\1/p' "$ASPM"); [ -n "$V" ] || V=$(cat "$ASPM" 2>/dev/null)
+        [ -n "$V" ] && [ "$V" != performance ] && echo performance > "$ASPM" 2>/dev/null \
+            && echo "$ASPM $V" >> "$CPUREST.new"
+    fi
+    cat "$CPUREST.new" >> "$CPUREST"; rm -f "$CPUREST.new"
+}
+awake_off() {
+    [ -f "$CPUREST" ] || return 0
+    while read -r f v; do [ -n "$f" ] && echo "$v" > "$f" 2>/dev/null; done < "$CPUREST"
+    rm -f "$CPUREST"
+}
+awake_says() {   # one line on what 'awake' changed
+    N=$(grep -c '/disable ' "$CPUREST" 2>/dev/null); G=$(grep -c 'scaling_governor ' "$CPUREST" 2>/dev/null)
+    P=$(grep -c "^$ASPM " "$CPUREST" 2>/dev/null)
+    MX=$(sed -n 's|/disable 0$||p' "$CPUREST" 2>/dev/null | while read -r s; do cat "$s/latency" 2>/dev/null; done | sort -n | tail -n 1)
+    if [ "${N:-0}${G:-0}${P:-0}" = 000 ]; then echo "nothing to change here (no deeper sleep states, governor or PCIe naps exposed)"
+    else echo "${N:-0} deep CPU sleep states off (they took up to ${MX:-?}us to wake), ${G:-0} CPUs at a fixed top clock, PCIe naps $([ "${P:-0}" -gt 0 ] && echo off || echo unchanged)"; fi
+}
 
-echo "== [3/5] Installing sqm-scripts + luci-app-sqm..."
-apk update
-apk add sqm-scripts luci-app-sqm
+# ---- move: nobatch (record "dev rx-usecs adaptive" per card, write back on undo) -----
+nics() {         # physical, wired network cards only
+    for d in "$NETSYS"/*; do
+        [ -e "$d/device" ] || continue
+        [ -e "$d/wireless" ] || [ -e "$d/phy80211" ] && continue
+        echo "${d##*/}"
+    done
+}
+coal_get() {     # -> "<rx-usecs> <adaptive-rx on|off|->"
+    ethtool -c "$1" 2>/dev/null | awk '
+        { l = tolower($0) }
+        match(l, /adaptive rx: *[a-z]+/) { ad = substr(l, RSTART, RLENGTH); sub(/.*: */, "", ad) }
+        l ~ /^[ \t]*rx[- ]usecs:/ && us == "" { us = $NF }
+        END { if (us ~ /^[0-9]+$/) print us, (ad == "" ? "-" : ad) }'
+}
+nobatch_on() {
+    : > "$NICREST.new"
+    for n in $(nics); do
+        set -- $(coal_get "$n"); [ -n "$1" ] || continue
+        [ "$1" = 0 ] && [ "$2" != on ] && continue
+        if [ "$2" = on ]; then ethtool -C "$n" adaptive-rx off rx-usecs 0 >/dev/null 2>&1
+        else ethtool -C "$n" rx-usecs 0 >/dev/null 2>&1; fi && echo "$n $1 $2" >> "$NICREST.new"
+    done
+    cat "$NICREST.new" >> "$NICREST"; rm -f "$NICREST.new"
+}
+nobatch_off() {
+    [ -f "$NICREST" ] || return 0
+    while read -r n u a; do
+        [ -n "$n" ] || continue
+        if [ "$a" = on ]; then ethtool -C "$n" adaptive-rx on rx-usecs "$u" >/dev/null 2>&1
+        else ethtool -C "$n" rx-usecs "$u" >/dev/null 2>&1; fi
+    done < "$NICREST"
+    rm -f "$NICREST"
+}
+nobatch_says() {
+    L=$(awk '{printf "%s%s", (NR>1 ? " " : ""), $1}' "$NICREST" 2>/dev/null)
+    [ -n "$L" ] && echo "interrupt batching off on: $L" || echo "nothing to change (cards already unbatched, or the driver won't allow it)"
+}
 
-echo "== [4/5] Configuring SQM: cake + layer_cake (honors your DSCP marks)..."
-uci -q delete sqm.@queue[0] 2>/dev/null || true
-uci add sqm queue >/dev/null
-uci set sqm.@queue[-1].enabled='1'
-uci set sqm.@queue[-1].interface="$WANDEV"
-uci set sqm.@queue[-1].download="$DL"
-uci set sqm.@queue[-1].upload="$UL"
-uci set sqm.@queue[-1].qdisc='cake'
-uci set sqm.@queue[-1].script='layer_cake.qos'
-uci set sqm.@queue[-1].linklayer='ethernet'
-uci set sqm.@queue[-1].overhead='44'
-uci set sqm.@queue[-1].qdisc_advanced='0'
-uci commit sqm
+# ---- the path -----------------------------------------------------------------------
+teardown() {     # removes only what is ours; safe any time
+    W=${WAN:-$(getr wan)}
+    if [ -n "$W" ]; then
+        tc filter show dev "$W" parent ffff: 2>/dev/null | grep -q "$IFB" && tc qdisc del dev "$W" ingress 2>/dev/null
+        tc qdisc show dev "$W" 2>/dev/null | grep -Eq "prio $UP|cake $UC" && tc qdisc del dev "$W" root 2>/dev/null
+    fi
+    ip link show "$IFB" >/dev/null 2>&1 && ip link del "$IFB" 2>/dev/null
+    nft delete table inet "$TABLE" 2>/dev/null
+    return 0
+}
+undo_all() { teardown; awake_off; nobatch_off; give_back; setr state off; }
+fail()   { echo "!! $1 failed -- undoing everything" >&2; undo_all; exit 1; }
+refuse() { undo_all; die "$1 -- turn that off first (nothing was changed)"; }
 
-echo "== [5/5] Enabling and starting SQM..."
-/etc/init.d/sqm enable
-/etc/init.d/sqm restart
+build() {
+    # upload: CAKE -- with 'bypass', a strict front lane in front of it
+    if has bypass; then
+        tc qdisc replace dev "$WAN" root handle "$UP" prio bands 2 priomap $PRIOMAP || fail "front lane (upload)"
+        tc qdisc add dev "$WAN" parent "${UP}1" handle "$UF" pfifo limit 64 || fail "front-lane queue (upload)"
+        tc qdisc add dev "$WAN" parent "${UP}2" handle "$UC" cake bandwidth "${UL}kbit" rtt "$RTT" \
+            diffserv3 nat dual-srchost overhead 44 || fail "upload CAKE"
+        tc filter add dev "$WAN" parent "$UP" protocol all prio 1 handle "$LABEL/$LMASK" fw classid "${UP}1" \
+            action police rate "$CAP" burst 64k conform-exceed continue/ok || fail "front-lane filter (upload)"
+    else
+        tc qdisc replace dev "$WAN" root handle "$UC" cake bandwidth "${UL}kbit" rtt "$RTT" \
+            diffserv3 nat dual-srchost overhead 44 || fail "upload CAKE"
+    fi
+    # the PS5's real-time traffic, by IP: EF (-> Voice), connection label, packet mark
+    nft -f - <<EOF || fail "PS5 rule"
+table inet $TABLE {
+  chain post {
+    type filter hook postrouting priority 0; policy accept;
+    oifname "$WAN" ip saddr $PS5 meta l4proto udp udp dport != { $EXCLUDE } counter ip dscp set ef ct mark set ct mark and 0xffff00ff or $LABEL meta mark set meta mark and 0xffff00ff or $LABEL
+  }
+}
+EOF
+    # download: our IFB + CAKE (labeled -> Voice, rest -> Best Effort), front lane with 'bypass'
+    ip link add "$IFB" type ifb 2>/dev/null; ip link set "$IFB" up || fail "IFB device"
+    if has bypass; then
+        tc qdisc replace dev "$IFB" root handle "$DP" prio bands 2 priomap $PRIOMAP || fail "front lane (download)"
+        tc qdisc add dev "$IFB" parent "${DP}1" handle "$DF" pfifo limit 64 || fail "front-lane queue (download)"
+        tc qdisc add dev "$IFB" parent "${DP}2" handle "$DC" cake bandwidth "${DL}kbit" rtt "$RTT" \
+            diffserv3 nat dual-dsthost ingress wash overhead 44 || fail "download CAKE"
+        tc filter add dev "$IFB" parent "$DP" protocol all prio 1 handle "$LABEL/$LMASK" fw classid "${DP}1" \
+            action police rate "$CAP" burst 64k conform-exceed continue/ok || fail "front-lane filter (download)"
+    else
+        tc qdisc replace dev "$IFB" root handle "$DC" cake bandwidth "${DL}kbit" rtt "$RTT" \
+            diffserv3 nat dual-dsthost ingress wash overhead 44 || fail "download CAKE"
+    fi
+    tc filter add dev "$IFB" parent "$DC" protocol all prio 1 handle "$LABEL/$LMASK" fw \
+        action skbedit priority "${DC}3" || fail "download Voice filter"
+    tc filter add dev "$IFB" parent "$DC" protocol all prio 2 u32 match u32 0 0 \
+        action skbedit priority "${DC}2" || fail "download catch-all filter"
+    tc qdisc add dev "$WAN" handle ffff: ingress || fail "WAN ingress hook"
+    tc filter add dev "$WAN" parent ffff: protocol all prio 1 u32 match u32 0 0 \
+        action ctinfo cpmark "$LMASK" pipe action mirred egress redirect dev "$IFB" \
+        || fail "label copy + redirect"
+}
 
-echo ""
-echo "== Verify CAKE is live on $WANDEV:"
-tc qdisc show dev "$WANDEV" | head -4
-echo ""
-echo "== DONE. Now run the bufferbloat test: https://www.waveform.com/tools/bufferbloat"
-echo "   Target: A/A+ with flat latency under load. If achieved: closed, no further tuning."
+verify() {
+    nft list table inet "$TABLE" >/dev/null 2>&1 || return 1
+    tc filter show dev "$WAN" parent ffff: 2>/dev/null | grep -q "$IFB" || return 1
+    tc qdisc show dev "$WAN" 2>/dev/null | grep -q "cake $UC" || return 1
+    tc qdisc show dev "$IFB" 2>/dev/null | grep -q "cake $DC" || return 1
+    tc filter show dev "$IFB" parent "$DC" 2>/dev/null | grep -q fw || return 1
+    if has bypass; then
+        tc qdisc show dev "$WAN" 2>/dev/null | grep -q "prio $UP" || return 1
+        tc qdisc show dev "$IFB" 2>/dev/null | grep -q "prio $DP" || return 1
+        tc filter show dev "$WAN" parent "$UP" 2>/dev/null | grep -q police || return 1
+        tc filter show dev "$IFB" parent "$DP" 2>/dev/null | grep -q police || return 1
+    fi
+    return 0
+}
+
+on() {
+    MOVES=""; NUMS=""; GOT=0
+    for a in "$@"; do
+        case "$a" in
+            [0-9]*)               NUMS="$NUMS $a" ;;
+            all)                  MOVES="$MOVES $ALLMOVES"; GOT=1 ;;
+            bypass|awake|nobatch) MOVES="$MOVES $a"; GOT=1 ;;
+            *) die "unknown move '$a' -- use: bypass awake nobatch (or all)" ;;
+        esac
+    done
+    [ "$GOT" = 1 ] || MOVES=$(getr moves | tr '+' ' ')
+    MOVES=$(norm "$MOVES"); [ -n "$MOVES" ] || MOVES=$ALLMOVES
+    set -- $NUMS
+    DL=${1:-$(getr dl)}; DL=${DL:-120000}
+    UL=${2:-$(getr ul)}; UL=${UL:-80000}
+    RR=${3:-$(getr rtt)}; RR=${RR:-1}
+    isnum "$DL" && [ "$DL" -ge 1000 ] || die "download must be kbit, e.g. 120000"
+    isnum "$UL" && [ "$UL" -ge 1000 ] || die "upload must be kbit, e.g. 80000"
+    RTT=$(rtt_arg "$RR") || true; [ -n "$RTT" ] || die "rtt must be like 1, 2ms or 500us"
+    case "$EXCLUDE" in *[!0-9,\ ]*|'') die "EXCLUDE must be ports like \"53, 123, 443\"" ;; esac
+    case "$CAP" in [0-9]*[kKmM]bit) ;; *) die "CAP must be like 4mbit or 800kbit" ;; esac
+    isnum "$AWAKE_US" || die "AWAKE_US must be a whole number of microseconds"
+    find_wan; find_ps5
+    # everything a move needs is checked BEFORE anything changes
+    have_mod act_ctinfo || die "act_ctinfo not found -- run: apk add kmod-sched-ctinfo   (nothing was changed)"
+    if has bypass; then
+        have_mod sch_prio && have_mod act_police \
+            || die "bypass needs two modules -- run: apk add kmod-sched-prio kmod-sched-act-police   (nothing was changed)"
+    fi
+    if has nobatch; then
+        command -v ethtool >/dev/null 2>&1 || die "nobatch needs ethtool -- run: apk add ethtool   (nothing was changed)"
+    fi
+    teardown; awake_off; nobatch_off          # clean slate: originals are back before we record again
+    own
+    FR=$(foreign); [ -n "$FR" ] && refuse "something else is shaping $WAN ($FR)"
+    tc qdisc show dev "$WAN" ingress 2>/dev/null | grep -q ingress && refuse "something else owns $WAN's ingress hook"
+    build
+    has awake && awake_on
+    has nobatch && nobatch_on
+    verify || fail "verification"
+    setr state on; setr dl "$DL"; setr ul "$UL"; setr rtt "$RR"; setr wan "$WAN"; setr ps5 "$PS5"
+    setr moves "$(echo "$MOVES" | tr ' ' '+')"
+    echo "== triz on: $(label) -- PS5 $PS5 via $WAN, ${DL}/${UL} kbit, rtt $RTT -- verified"
+    has bypass && echo "   bypass:  PS5 real-time packets skip CAKE's clock both ways (cap $CAP, overflow -> Voice lane)"
+    has awake && echo "   awake:   $(awake_says)"
+    has nobatch && echo "   nobatch: $(nobatch_says)"
+    echo "   nothing changes during play; 'sh triz.sh off' puts everything back"
+}
+
+status() {
+    if [ "$(getr state)" != on ]; then echo "== triz: off"; return 0; fi
+    WAN=$(getr wan); PS5=$(getr ps5); MOVES=$(norm "$(getr moves | tr '+' ' ')")
+    echo "== triz: on -- $(label) -- PS5 $PS5, WAN $WAN, $(getr dl)/$(getr ul) kbit, rtt $(rtt_arg "$(getr rtt)")"
+    if ! verify; then
+        echo "!! recorded as on, but the router doesn't show it (reboot or WAN restart?)"
+        echo "   run: sh triz.sh on    (or: sh triz.sh off  to hand the router back to SQM)"
+        return 0
+    fi
+    N=$(nft list table inet "$TABLE" 2>/dev/null | awk '/counter/{for(i=1;i<NF;i++) if($i=="packets") print $(i+1)}' | head -n 1)
+    echo "   PS5 real-time packets marked so far: ${N:-0}"
+    if has bypass; then
+        FU=$(tc -s qdisc show dev "$WAN" 2>/dev/null | awk -v h="$UF" '$1=="qdisc"{c=$3} c==h && $1=="Sent"{print $4; exit}')
+        FD=$(tc -s qdisc show dev "$IFB" 2>/dev/null | awk -v h="$DF" '$1=="qdisc"{c=$3} c==h && $1=="Sent"{print $4; exit}')
+        echo "   bypass:  front-lane packets -- upload ${FU:-?}, download ${FD:-?}"
+    else
+        VU=$(tc -s qdisc show dev "$WAN" 2>/dev/null | awk '$1=="qdisc"{c=$2} c=="cake" && $1=="pkts"{print $NF; exit}')
+        VD=$(tc -s qdisc show dev "$IFB" 2>/dev/null | awk '$1=="qdisc"{c=$2} c=="cake" && $1=="pkts"{print $NF; exit}')
+        echo "   Voice-lane packets: upload ${VU:-?}, download ${VD:-?}"
+    fi
+    has awake && echo "   awake:   $(awake_says)"
+    has nobatch && echo "   nobatch: $(nobatch_says)"
+    [ -n "$(getr sqm_queues)" ] && echo "   SQM: off while this runs"
+    return 0
+}
+
+off() {
+    WAN=$(getr wan)
+    [ -n "$WAN" ] || WAN=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}')
+    LIVE=0
+    nft list table inet "$TABLE" >/dev/null 2>&1 && LIVE=1
+    ip link show "$IFB" >/dev/null 2>&1 && LIVE=1
+    [ -f "$CPUREST" ] || [ -f "$NICREST" ] && LIVE=1
+    if [ ! -f "$REC" ] && [ "$LIVE" = 0 ]; then echo "== triz: nothing to undo"; return 0; fi
+    NOREC=0; [ -f "$REC" ] || NOREC=1
+    undo_all
+    echo "== triz off: lanes, CAKE and the rule removed; CPU sleep, card batching, SQM and flow offloading back as they were"
+    if [ "$NOREC" = 1 ]; then
+        echo "!! the record was missing, so SQM had nothing saved to restore. If you use SQM,"
+        echo "   re-enable your queue in /etc/config/sqm (enabled '1'), then: /etc/init.d/sqm restart"
+    fi
+}
+
+case "$1" in
+    on)     shift; on "$@" ;;
+    off)    off ;;
+    status) status ;;
+    *)      awk 'NR==1{next} /^#/{print; next} {exit}' "$0"
+            case "$1" in
+                [0-9]*|bypass|awake|nobatch|all) echo "!! missing the command -- did you mean:  sh triz.sh on $*" >&2 ;;
+                '') ;;
+                *) echo "!! unknown command: $1   (use: on | status | off)" >&2 ;;
+            esac
+            exit 1 ;;
+esac
