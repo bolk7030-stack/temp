@@ -1,68 +1,81 @@
 #!/bin/sh
-set -u
+# pausetime.sh -- set or show how long each pause frame the router sends asks
+# the device on the other end of the cable to stop. Intel igb/igc cards only.
+#
+#   sh pausetime.sh              show eth0's pause time
+#   sh pausetime.sh 1            1 ms on eth0
+#   sh pausetime.sh .01 eth1     0.01 ms on eth1
+#   sh pausetime.sh max          0xffff, the driver default (33.5 ms at gigabit)
+#
+# The card counts in steps of 512 bit times (0.000512 ms at gigabit), so the
+# time you give is rounded to the nearest step at the link's current speed.
+# It only matters while the card sends pauses (tx pause on).
+# The driver puts 0xffff back at every card reset: reboot, link down/up,
+# an EEE change (triz link), or ethtool -A ... autoneg on. Run this after those.
 
-echo "[1/5] Installing WireGuard..."
-apk update
-apk add wireguard-tools kmod-wireguard curl
+MS=${1:-show}; DEV=${2:-eth0}
+die() { echo "!! $*" >&2; exit 1; }
 
-echo "[2/5] Configuring wg0..."
-uci -q delete network.wg0 || true
-uci -q delete network.wg0_peer || true
+case "$MS" in
+    show|max) ;;
+    ''|.|*[!0-9.]*|*.*.*) die "give a time in ms (like 1 or .01), or max, or nothing to just show it" ;;
+esac
+[ -e "/sys/class/net/$DEV/device" ] || die "$DEV isn't a network card on this router"
+DRV=$(readlink "/sys/class/net/$DEV/device/driver" 2>/dev/null); DRV=${DRV##*/}
+case "$DRV" in
+    igb|igc) ;;
+    *) die "$DEV uses '${DRV:-no driver}' -- this only knows Intel igb/igc cards (nothing was changed)" ;;
+esac
+command -v python3 >/dev/null 2>&1 && python3 -c 'import ctypes, mmap' 2>/dev/null \
+    || die "needs python3 -- run: apk add python3   (nothing was changed)"
+SPEED=$(cat "/sys/class/net/$DEV/speed" 2>/dev/null)
+case "$SPEED" in ''|*[!0-9]*) SPEED=0 ;; esac
+[ "$SPEED" -gt 0 ] || [ "$MS" = show ] || [ "$MS" = max ] \
+    || die "$DEV has no link, so there's no speed to convert ms with (nothing was changed)"
 
-uci set network.wg0=interface
-uci set network.wg0.proto='wireguard'
-uci set network.wg0.private_key='CGWiEE11kp+uYLamVnj85sEujkAyOL6diw4n7/5MWVk='
-uci add_list network.wg0.addresses='10.72.208.125/32'
-uci add_list network.wg0.addresses='fc00:bbbb:bbbb:bb01::9:d07c/128'
+python3 - "$DEV" "$DRV" "$SPEED" "$MS" <<'EOF'
+import ctypes, mmap, os, sys
+dev, drv, speed, want = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+CTRL, FCTTV, FCRTH = 0x0000, 0x0170, 0x2168   # same offsets on igb and igc
+TFCE, MAX = 0x10000000, 0xFFFF                # "card sends pauses" bit; largest pause time
 
-echo "[3/5] Configuring Mullvad peer..."
-uci set network.wg0_peer=wireguard_wg0
-uci set network.wg0_peer.interface='wg0'
-uci set network.wg0_peer.public_key='cYqP1UqhOYuaj47e4jAbgL55h52L+ALjtML26OtBvFU='
-uci set network.wg0_peer.endpoint_host='185.141.119.161'
-uci set network.wg0_peer.endpoint_port='51820'
-uci set network.wg0_peer.persistent_keepalive='25'
-uci set network.wg0_peer.route_allowed_ips='1'
-uci add_list network.wg0_peer.allowed_ips='0.0.0.0/0'
-uci add_list network.wg0_peer.allowed_ips='::/0'
+def ms(q):                                     # pause-time steps -> ms at this link speed
+    return "%.6g ms" % (q * 512.0 / (speed * 1000)) if speed else "? ms (no link)"
 
-echo "[4/5] Firewall..."
-uci -q delete firewall.vpn || true
-uci -q delete firewall.vpn_forward || true
+try:
+    fd = os.open("/sys/class/net/%s/device/resource0" % dev, os.O_RDWR | os.O_SYNC)
+    m = mmap.mmap(fd, 0x3000)
+except (OSError, ValueError) as e:
+    sys.exit("!! can't reach %s's registers: %s (nothing was changed)" % (dev, e))
 
-uci set firewall.vpn=zone
-uci set firewall.vpn.name='vpn'
-uci add_list firewall.vpn.network='wg0'
-uci set firewall.vpn.input='REJECT'
-uci set firewall.vpn.output='ACCEPT'
-uci set firewall.vpn.forward='REJECT'
-uci set firewall.vpn.masq='1'
-uci set firewall.vpn.mtu_fix='1'
+def reg(off):                                  # one 32-bit register, read and written whole
+    return ctypes.c_uint32.from_buffer(m, off)
 
-uci set firewall.vpn_forward=forwarding
-uci set firewall.vpn_forward.src='lan'
-uci set firewall.vpn_forward.dest='vpn'
+pt = reg(FCTTV)
+old = pt.value & MAX
+print("%s (%s, %s)" % (dev, drv, "%d Mb/s" % speed if speed else "no link"))
+print("pause_time was 0x%04x = %s" % (old, ms(old)))
 
-echo "[5/5] Applying..."
-uci commit network
-uci commit firewall
+if want != "show":
+    if want == "max":
+        q = MAX
+    else:
+        q = int(float(want) * speed * 1000 / 512 + 0.5)
+        if q < 1:
+            sys.exit("!! %s ms is less than one step (%s). To stop the router sending "
+                     "pauses, turn tx pause off instead (nothing was changed)" % (want, ms(1)))
+        if q > MAX:
+            print("   %s ms is more than one pause can ask for at %d Mb/s, so it's capped" % (want, speed))
+            q = MAX
+    pt.value = q
+    new = pt.value & MAX
+    print("pause_time now 0x%04x = %s" % (new, ms(new)))
+    if new != q:
+        print("!! the card kept 0x%04x, not 0x%04x" % (new, q))
 
-/etc/init.d/network restart || true
-sleep 5
-/etc/init.d/firewall restart || true
-
-echo "[Manual ifup wg0]"
-ifup wg0 || true
-sleep 3
-
-echo "Checking WireGuard..."
-ip link show wg0 || true
-wg show || true
-
-echo "Public IP:"
-curl -4 ifconfig.me || true
-echo
-
-echo "DONE"
-echo "VPN OFF: ifdown wg0"
-echo "VPN ON : ifup wg0"
+if not reg(CTRL).value & TFCE:
+    print("   note: %s isn't sending pauses (tx pause off), so the pause time isn't used" % dev)
+elif reg(FCRTH).value == 0:
+    print("   note: tx pause is on, but its trigger level is 0 (tx was off at the last card reset).")
+    print("   Reset the card with tx on (ip link set %s down; ip link set %s up), then run this again." % (dev, dev))
+EOF
