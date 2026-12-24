@@ -5,11 +5,12 @@
 #   sh napi.sh                   show the settings and which cores serve each card
 #   sh napi.sh watch 60          count runs that ran out of budget in the next 60 s (play meanwhile)
 #   sh napi.sh holds [card]      set the two NAPI waits (gro_flush_timeout, napi_defer_hard_irqs) to 0
-#   sh napi.sh budget 600 8000   let one run handle up to 600 packets or 8000 us (no numbers: double both)
+#   sh napi.sh budget 600 40000  set the per-run packet and time budgets (no numbers: double both)
 #   sh napi.sh threaded [card]   give each queue its own real-time thread on its card's cores
 #   sh napi.sh off               put back everything this script changed
 #
-# With no card, holds and threaded do every wired card.
+# With no card, holds and threaded do every wired card. The kernel won't take a
+# time budget below its default, two clock ticks (20000 us on a 100 Hz kernel).
 # Run watch first. If the cards' cores show no squeezed runs, NAPI keeps up and
 # budget/threaded won't help. Everything here is lost at reboot; run it after
 # 'sh triz3.sh on' so it sees isolate's core layout.
@@ -62,10 +63,10 @@ snap() {           # per CPU: id, packets, dropped, squeezed runs
              return v }
          { print (NF >= 13 ? h($13) : NR - 1), h($1), h($2), h($3) }' "$SOFTNET"
 }
-setv() {           # write a value, remembering the original the first time
-    [ -f "$1" ] || return 1
+setv() {           # write a value, remembering the original the first time; ERR says why it failed
+    [ -f "$1" ] || { ERR="$1 isn't there"; return 1; }
     O=$(cat "$1" 2>/dev/null); [ "$O" = "$2" ] && return 0
-    echo "$2" > "$1" 2>/dev/null || return 1
+    ERR=$( { echo "$2" > "$1"; } 2>&1 ) || return 1
     grep -q "^$1 " "$REST" 2>/dev/null || echo "$1 $O" >> "$REST"
 }
 
@@ -108,7 +109,7 @@ holds() {
         for f in gro_flush_timeout napi_defer_hard_irqs; do
             p=$NET/$n/$f; [ -f "$p" ] || continue
             O=$(cat "$p" 2>/dev/null); [ "$O" = 0 ] && continue
-            if setv "$p" 0; then echo "$n: $f $O -> 0"; K=$((K + 1)); else echo "!! $n: couldn't set $f"; fi
+            if setv "$p" 0; then echo "$n: $f $O -> 0"; K=$((K + 1)); else echo "!! $n: couldn't set $f: $ERR"; fi
         done
     done
     [ "$K" = 0 ] && echo "every card already had both waits at 0 (nothing was changed)"
@@ -119,8 +120,14 @@ budget() {
     isnum "$B" && isnum "$U" || die "this kernel doesn't show netdev_budget/netdev_budget_usecs (nothing was changed)"
     P=${1:-$((B * 2))}; T=${2:-$((U * 2))}
     isnum "$P" && isnum "$T" && [ "$P" -gt 0 ] && [ "$T" -gt 0 ] \
-        || die "give packets and microseconds, like: sh napi.sh budget 600 8000"
-    setv "$CORE/netdev_budget" "$P" && setv "$CORE/netdev_budget_usecs" "$T" || die "couldn't write the budgets"
+        || die "give packets and microseconds, like: sh napi.sh budget $((B * 2)) $((U * 2))"
+    if [ "$P" -lt "$B" ] || [ "$T" -lt "$U" ]; then
+        echo "   note: that's lower than now ($B packets, $U us), so runs will end sooner"
+    fi
+    setv "$CORE/netdev_budget_usecs" "$T" || die "couldn't write the time budget: $ERR -- the kernel won't take \
+less than its default, two clock ticks (nothing was changed)"
+    setv "$CORE/netdev_budget" "$P" \
+        || die "couldn't write the packet budget: $ERR (the time budget is now $T us; sh napi.sh off puts it back)"
     echo "budget per run: $B -> $P packets, $U -> $T us"
 }
 
@@ -131,7 +138,7 @@ threaded() {
         || die "needs python3 -- run: apk add python3   (nothing was changed)"
     for n in $(pick "$1"); do
         [ -f "$NET/$n/threaded" ] || { echo "!! $n: this kernel has no threaded NAPI"; continue; }
-        setv "$NET/$n/threaded" 1 || echo "!! $n: couldn't turn threaded on"
+        setv "$NET/$n/threaded" 1 || echo "!! $n: couldn't turn threaded on: $ERR"
     done
     sleep 1
     for n in $(pick "$1"); do
