@@ -1,0 +1,81 @@
+#!/bin/sh
+# resumegap.sh -- set or show how far a card's receive buffer must drain below
+# its pause level before the card sends "resume". Intel igb/igc cards only.
+#
+#   sh resumegap.sh              show eth0's pause level, resume level and gap
+#   sh resumegap.sh 64           resume after draining 64 bytes below the pause level
+#   sh resumegap.sh 256 eth1     same on eth1
+#   sh resumegap.sh default      back to 16 bytes, the driver's gap
+#
+# The gap moves in 16-byte steps; 16 is the smallest and the driver's choice.
+# A bigger gap makes each pause last longer (more must drain before resume),
+# unless the pause time runs out first. Only used while the card sends pauses.
+# The driver puts it back at every card reset: reboot, link down/up, an EEE
+# change (triz link), or ethtool -A ... autoneg on. Run this after those.
+
+GAP=${1:-show}; DEV=${2:-eth0}
+die() { echo "!! $*" >&2; exit 1; }
+
+case "$GAP" in
+    show|default) ;;
+    ''|*[!0-9]*) die "give the gap in bytes (like 64), or default, or nothing to just show it" ;;
+esac
+[ -e "/sys/class/net/$DEV/device" ] || die "$DEV isn't a network card on this router"
+DRV=$(readlink "/sys/class/net/$DEV/device/driver" 2>/dev/null); DRV=${DRV##*/}
+case "$DRV" in
+    igb|igc) ;;
+    *) die "$DEV uses '${DRV:-no driver}' -- this only knows Intel igb/igc cards (nothing was changed)" ;;
+esac
+command -v python3 >/dev/null 2>&1 && python3 -c 'import ctypes, mmap' 2>/dev/null \
+    || die "needs python3 -- run: apk add python3   (nothing was changed)"
+SPEED=$(cat "/sys/class/net/$DEV/speed" 2>/dev/null)
+case "$SPEED" in ''|*[!0-9]*) SPEED=0 ;; esac
+
+python3 - "$DEV" "$DRV" "$SPEED" "$GAP" <<'EOF'
+import ctypes, mmap, os, sys
+dev, drv, speed, want = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+CTRL, FCTTV, FCRTL, FCRTH = 0x0000, 0x0170, 0x2160, 0x2168   # same offsets on igb and igc
+TFCE, XONE, LEVEL, STEP = 0x10000000, 0x80000000, 0x7FFFFFF0, 16
+
+try:
+    fd = os.open("/sys/class/net/%s/device/resource0" % dev, os.O_RDWR | os.O_SYNC)
+    m = mmap.mmap(fd, 0x3000)
+except (OSError, ValueError) as e:
+    sys.exit("!! can't reach %s's registers: %s (nothing was changed)" % (dev, e))
+
+def reg(off):                                  # one 32-bit register, read and written whole
+    return ctypes.c_uint32.from_buffer(m, off)
+
+lo, hi = reg(FCRTL), reg(FCRTH)
+high, low = hi.value & LEVEL, lo.value & LEVEL
+pt = reg(FCTTV).value & 0xFFFF
+print("%s (%s, %s)" % (dev, drv, "%d Mb/s" % speed if speed else "no link"))
+print("pause at   %6d bytes in the receive buffer" % high)
+print("resume at  %6d bytes (gap %d bytes, resume frames %s)"
+      % (low, high - low, "on" if lo.value & XONE else "off"))
+print("pause_time 0x%04x%s" % (pt, " = %.6g ms" % (pt * 512.0 / (speed * 1000)) if speed else ""))
+
+if want != "show":
+    if high == 0:
+        sys.exit("!! the pause level is 0 (tx was off at the last card reset), so there's "
+                 "no level to measure a gap from (nothing was changed)")
+    gap = STEP if want == "default" else int(want)
+    if gap < STEP:
+        sys.exit("!! the smallest gap is %d bytes (nothing was changed)" % STEP)
+    gap = (gap + STEP // 2) // STEP * STEP     # round to the card's 16-byte steps
+    if gap > high - STEP:
+        sys.exit("!! %s bytes is more than the buffer allows here; the most is %d "
+                 "(nothing was changed)" % (want, high - STEP))
+    lo.value = (lo.value & XONE) | (high - gap)
+    low = lo.value & LEVEL
+    print("resume now %6d bytes (gap %d bytes)" % (low, high - low))
+    if high - low != gap:
+        print("!! the card kept a gap of %d, not %d" % (high - low, gap))
+
+if not reg(CTRL).value & TFCE:
+    print("   note: %s isn't sending pauses (tx pause off), so these levels aren't used" % dev)
+elif high == 0:
+    print("   note: tx pause is on, but its pause level is 0 (tx was off at the last card reset)")
+elif not lo.value & XONE:
+    print("   note: resume frames are off, so pauses only end when the pause time runs out")
+EOF
