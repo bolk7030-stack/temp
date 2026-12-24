@@ -1,24 +1,32 @@
 #!/bin/sh
 # pausetime.sh -- set or show how long each pause frame the router sends asks
-# the device on the other end of the cable to stop. Intel igb/igc cards only.
+# the device on the other end of the cable to stop, and how often the card
+# repeats a pause while it's still behind (refresh). Intel igb/igc cards only.
 #
-#   sh pausetime.sh              show eth0's pause time
-#   sh pausetime.sh 1            1 ms on eth0
-#   sh pausetime.sh .01 eth1     0.01 ms on eth1
-#   sh pausetime.sh max          0xffff, the driver default (33.5 ms at gigabit)
+#   sh pausetime.sh                     show eth0's pause time and refresh
+#   sh pausetime.sh 1                   pause time 1 ms on eth0
+#   sh pausetime.sh .01 eth1            pause time 0.01 ms on eth1
+#   sh pausetime.sh max                 pause time 0xffff, the driver default (33.5 ms at gigabit)
+#   sh pausetime.sh refresh .05 eth1    repeat a pause every 0.05 ms while eth1 is still behind
+#   sh pausetime.sh refresh off eth1    no repeats (the default)
 #
-# The card counts in steps of 512 bit times (0.000512 ms at gigabit), so the
-# time you give is rounded to the nearest step at the link's current speed.
-# It only matters while the card sends pauses (tx pause on).
-# The driver puts 0xffff back at every card reset: reboot, link down/up,
-# an EEE change (triz link), or ethtool -A ... autoneg on. Run this after those.
+# Times are rounded to the card's steps of 512 bit times (0.000512 ms at
+# gigabit) at the link's current speed. Refresh is assumed to count in the same
+# steps; Intel's manual doesn't state its units, so the raw value is shown too.
+# Refresh at or below the pause time keeps the other end stopped for as long as
+# the router is behind; above it gives short pauses with sending in between.
+# Both only matter while the card sends pauses (tx pause on).
+# A card reset (reboot, link down/up, an EEE change, ethtool -A ... autoneg on)
+# puts the pause time back to 0xffff and refresh back to off. Run this after those.
 
-MS=${1:-show}; DEV=${2:-eth0}
+if [ "$1" = refresh ]; then WHAT=refresh; VAL=${2:-show}; DEV=${3:-eth0}
+else WHAT=pause; VAL=${1:-show}; DEV=${2:-eth0}; fi
 die() { echo "!! $*" >&2; exit 1; }
 
-case "$MS" in
-    show|max) ;;
-    ''|.|*[!0-9.]*|*.*.*) die "give a time in ms (like 1 or .01), or max, or nothing to just show it" ;;
+case "$WHAT:$VAL" in
+    *:show|pause:max|refresh:off) ;;
+    *:|*:.|*:*[!0-9.]*|*:*.*.*)
+        die "give a time in ms (like 1 or .01), max (pause time) or off (refresh), or nothing to just show it" ;;
 esac
 [ -e "/sys/class/net/$DEV/device" ] || die "$DEV isn't a network card on this router"
 DRV=$(readlink "/sys/class/net/$DEV/device/driver" 2>/dev/null); DRV=${DRV##*/}
@@ -30,17 +38,31 @@ command -v python3 >/dev/null 2>&1 && python3 -c 'import ctypes, mmap' 2>/dev/nu
     || die "needs python3 -- run: apk add python3   (nothing was changed)"
 SPEED=$(cat "/sys/class/net/$DEV/speed" 2>/dev/null)
 case "$SPEED" in ''|*[!0-9]*) SPEED=0 ;; esac
-[ "$SPEED" -gt 0 ] || [ "$MS" = show ] || [ "$MS" = max ] \
-    || die "$DEV has no link, so there's no speed to convert ms with (nothing was changed)"
+case "$VAL" in
+    show|max|off) ;;
+    *) [ "$SPEED" -gt 0 ] || die "$DEV has no link, so there's no speed to convert ms with (nothing was changed)" ;;
+esac
 
-python3 - "$DEV" "$DRV" "$SPEED" "$MS" <<'EOF'
+python3 - "$DEV" "$DRV" "$SPEED" "$WHAT" "$VAL" <<'EOF'
 import ctypes, mmap, os, sys
-dev, drv, speed, want = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
-CTRL, FCTTV, FCRTH = 0x0000, 0x0170, 0x2168   # same offsets on igb and igc
-TFCE, MAX = 0x10000000, 0xFFFF                # "card sends pauses" bit; largest pause time
+dev, drv, speed, what, want = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4], sys.argv[5]
+CTRL, FCTTV, FCRTH, FCRTV = 0x0000, 0x0170, 0x2168, 0x2460   # same offsets on igb and igc
+TFCE, MAX = 0x10000000, 0xFFFF                # "card sends pauses" bit; largest 16-bit value
 
-def ms(q):                                     # pause-time steps -> ms at this link speed
+def ms(q):                                     # card steps -> ms at this link speed
     return "%.6g ms" % (q * 512.0 / (speed * 1000)) if speed else "? ms (no link)"
+
+def rf_text(q):
+    return "off" if q == 0 else "0x%04x = %s" % (q, ms(q))
+
+def to_steps(text, name, hint):                # ms -> card steps
+    q = int(float(text) * speed * 1000 / 512 + 0.5)
+    if q < 1:
+        sys.exit("!! %s ms is less than one step (%s). %s (nothing was changed)" % (text, ms(1), hint))
+    if q > MAX:
+        print("   %s ms is more than the %s can hold at %d Mb/s, so it's capped" % (text, name, speed))
+        q = MAX
+    return q
 
 try:
     fd = os.open("/sys/class/net/%s/device/resource0" % dev, os.O_RDWR | os.O_SYNC)
@@ -51,30 +73,44 @@ except (OSError, ValueError) as e:
 def reg(off):                                  # one 32-bit register, read and written whole
     return ctypes.c_uint32.from_buffer(m, off)
 
-pt = reg(FCTTV)
-old = pt.value & MAX
+pt, rf = reg(FCTTV), reg(FCRTV)
 print("%s (%s, %s)" % (dev, drv, "%d Mb/s" % speed if speed else "no link"))
-print("pause_time was 0x%04x = %s" % (old, ms(old)))
 
-if want != "show":
-    if want == "max":
-        q = MAX
-    else:
-        q = int(float(want) * speed * 1000 / 512 + 0.5)
-        if q < 1:
-            sys.exit("!! %s ms is less than one step (%s). To stop the router sending "
-                     "pauses, turn tx pause off instead (nothing was changed)" % (want, ms(1)))
-        if q > MAX:
-            print("   %s ms is more than one pause can ask for at %d Mb/s, so it's capped" % (want, speed))
-            q = MAX
-    pt.value = q
-    new = pt.value & MAX
-    print("pause_time now 0x%04x = %s" % (new, ms(new)))
-    if new != q:
-        print("!! the card kept 0x%04x, not 0x%04x" % (new, q))
+if what == "pause":
+    old = pt.value & MAX
+    print("pause_time was 0x%04x = %s" % (old, ms(old)))
+    if want != "show":
+        q = MAX if want == "max" else to_steps(want, "pause time",
+                "To stop the router sending pauses, turn tx pause off instead")
+        pt.value = q
+        new = pt.value & MAX
+        print("pause_time now 0x%04x = %s" % (new, ms(new)))
+        if new != q:
+            print("!! the card kept 0x%04x, not 0x%04x" % (new, q))
+    print("refresh        %s" % rf_text(rf.value & MAX))
+else:
+    print("pause_time     0x%04x = %s" % (pt.value & MAX, ms(pt.value & MAX)))
+    old = rf.value & MAX
+    print("refresh was    %s" % rf_text(old))
+    if want != "show":
+        q = 0 if want == "off" else to_steps(want, "refresh", "Use off for no repeats")
+        rf.value = (rf.value & 0xFFFF0000) | q
+        new = rf.value & MAX
+        print("refresh now    %s" % rf_text(new))
+        if new != q:
+            print("!! the card kept 0x%04x, not 0x%04x" % (new, q))
+
+p, r = pt.value & MAX, rf.value & MAX
+if r and r <= p:
+    print("   refresh comes before the pause runs out, so the other end stays stopped "
+          "for as long as %s is behind" % dev)
+elif r:
+    pct = 100.0 * p / r
+    print("   while %s is behind: stopped at most %s out of every %s (%s)"
+          % (dev, ms(p), ms(r), "<1%" if pct < 1 else "%d%%" % int(pct + 0.5)))
 
 if not reg(CTRL).value & TFCE:
-    print("   note: %s isn't sending pauses (tx pause off), so the pause time isn't used" % dev)
+    print("   note: %s isn't sending pauses (tx pause off), so pause time and refresh aren't used" % dev)
 elif reg(FCRTH).value == 0:
     print("   note: tx pause is on, but its trigger level is 0 (tx was off at the last card reset).")
     print("   Reset the card with tx on (ip link set %s down; ip link set %s up), then run this again." % (dev, dev))
